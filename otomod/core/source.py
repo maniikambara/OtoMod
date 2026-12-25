@@ -10,6 +10,7 @@ FINGERS = ('thumb', 'index', 'middle', 'ring', 'pinky')
 def meaning(name):
     """bone name -> (meaning, side). Supports Bip001, ValveBiped, bip_, Mixamo, VRM and Blender (.L/.R)."""
     n = re.sub(r'(?i)valvebiped\.?|mixamorig\d*:?|bip0*\d+|j_bip|^bip_|cc_base', ' ', name)
+    n = re.sub(r'(?<![A-Za-z])([LR])(?=(?:Up|Arm|Fore|Hand|Thigh|Calf|Leg|Foot)[A-Za-z]*)', r'\1 ', n)   # LUpArmTwist = left
     n = re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', n); n = re.sub(r'[_\-.:|]+', ' ', n).lower().strip()
     t = n.split(); side = 'L' if 'left' in t or 'l' in t else 'R' if 'right' in t or 'r' in t else ''
     g = re.sub(r'\b(left|right|l|r)\b', ' ', n); g = re.sub(r'\s+', ' ', g).strip(); r = g.replace(' ', '')

@@ -39,9 +39,10 @@ Tested on Windows 11 with Python 3.14 and Blender 5.3. Other versions may work b
 
 1. Double-click `OtoMod.bat`.
 2. **Inputs**: choose the `.glb` model and the folder of the example mod, then enter the character names and the game the model comes from.
-3. Press **Inspect model**. On **Model parts**, set weapons, effects and pets to "Do not use", and the face to "Face (texture only)".
-4. Press **Build mod**. The zip is saved in the output folder.
-5. Extract it into your GIMI Mods folder and press F10 in game. If something looks off, change a value under **Adjustments** and build again.
+3. **Preview** shows the model and the example mod side by side. Drag to turn both, scroll to zoom, drag with the right button to move.
+4. Press **Inspect model**. On **Model parts**, set weapons, effects and pets to "Do not use", and the face to "Face (texture only)".
+5. Press **Build mod**. The zip is saved in the output folder.
+6. Extract it into your GIMI Mods folder and press F10 in game. If something looks off, change a value under **Adjustments** and build again.
 
 Always check the result in game. OtoMod cannot run the game, and its previews only approximate the game's shading.
 

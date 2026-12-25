@@ -67,7 +67,7 @@ def build(p, log=print, progress=lambda f, t: None):
         g, f = assembly.iris['parts'][0]; uv = assembly.iris['b']['UV'][f].mean(1); l = np.median(tk.sample(tk.read_image(g['tex']['LightMap']), uv), 0) if 'LightMap' in g['tex'] else [0, 255, 0, 0]; al = float(np.median(tk.sample(tk.read_image(g['tex']['Diffuse']), uv)[:, 3])) if 'Diffuse' in g['tex'] else materials['hair']['alpha']; tk.save_dds(F('EyesDiffuse'), tk.iris_texture(assembly, log), al); tk.save_dds(F('EyesLightMap'), tk.flat_color(l[:3]), l[3], False); mat['Eyes'] = ('EyesDiffuse', 'EyesLightMap')
     n = next((g['tex']['NormalMap'] for g in R.b['image'] if 'NormalMap' in g['tex']), None)
     if n: tk.save_dds(F('NormalMap'), tk.flat_color([128, 128, 128] if np.median(tk.read_image(n)[..., 2]) > 60 else [128, 128, 0]), 255, False)
-    at['hair_color'] = hair; w = tk.face_texture(S, C, assembly, at, log)
+    at['hair_color'] = hair; at.setdefault('skin_color', kt.tolist() if tk.original_skin(C) is not None and not at.get('base_face') else None); w = tk.face_texture(S, C, assembly, at, log)
     if w: tk.save_dds(F('FaceDiffuse'), *w)
     progress(.84, 'Writing .ini and README'); writer.write_ini(staging, X, f'{name}: {p["genshin"]} as {p["mod"]} ({p["origin"]}). XXMI/GIMI, Global client.', C, base, st, mat, bool(w)); writer.write_readme(staging, p, S, C); progress(.87, 'Packing and verifying the zip'); os.makedirs(out, exist_ok=True); zf = os.path.join(out, name + '.zip')
     if os.path.isfile(zf): backup = os.path.join(work, 'backups'); os.makedirs(backup, exist_ok=True); shutil.copy2(zf, os.path.join(backup, time.strftime(f'{name}_%Y%m%d_%H%M%S.zip')))
@@ -95,7 +95,7 @@ def _stand_in_face(assembly, work):
     o = []
     for b, j in zip(assembly.S.parts, assembly.kind) if assembly else ():
         if j == 'face' and b['image'] is not None and len(b['F']) > 400:
-            f = os.path.join(work, f'face_{b["image"]}.png'); im = np.asarray(assembly.S.image[b['image']]).astype(float); k = tk.looks_like_skin(im) & (im[..., 0] > 160); q = tk.point_colors(im, b['UV'][b['F']].mean(1)); q = q[tk.looks_like_skin(q)]; im = np.where(k[..., None], im * (assembly.skin[1] / np.median(q, 0) if len(q) > 40 else 1), im); Image.fromarray(np.clip(im, 0, 255).astype('u1')).save(f, compress_level=1); P = assembly.head(b['P']); F = b['F']; mt = A([a == 'eye' for a, _ in assembly.S.meaning]); F = F[b['B'][:, mt].sum(1)[F].mean(1) < .3] if mt.any() else F; o.append(dict(P=P - [0, 0, .001], F=F, UV=b['UV'], N=normal(P, F), png=f, width=np.zeros(len(P)), shade=(.92, .74, .70)))
+            f = os.path.join(work, f'face_{b["image"]}.png'); im = np.asarray(assembly.S.image[b['image']]).astype(float); q = tk.point_colors(im, b['UV'][b['F']].mean(1)); q = q[tk.looks_like_skin(q)]; r = assembly.skin[1] / np.median(q, 0) if len(q) > 40 else np.ones(3); w = (np.clip((im[..., 0] - 70) / 110, 0, 1) * np.clip((im[..., 0] - im[..., 2]) / 24, 0, 1))[..., None]; c = im * (1 + (r - 1) * w); im = c * np.minimum(1, 246 / np.maximum(c.max(-1, keepdims=True), 1)); Image.fromarray(np.clip(im, 0, 255).astype('u1')).save(f, compress_level=1); P = assembly.head(b['P']); F = b['F']; mt = A([a == 'eye' for a, _ in assembly.S.meaning]); F = F[b['B'][:, mt].sum(1)[F].mean(1) < .3] if mt.any() else F; o.append(dict(P=P - [0, 0, .001], F=F, UV=b['UV'], N=normal(P, F), png=f, width=np.zeros(len(P)), shade=(.92, .74, .70)))
     return o
 
 

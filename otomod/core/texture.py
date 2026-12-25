@@ -130,8 +130,24 @@ def _face_skin(a):
     return np.median(q[m], 0).astype(float) if m.sum() > 200 else None
 
 
+def original_skin(C):
+    """some example mods repaint only the face with a tan; the untouched arm skin in the outfit texture and the swatches beside the face then agree on the character's real color"""
+    if not C.face: return None
+    a = read_image(C.face['files'][0])[..., :3]; face = _face_skin(a); h, w = a.shape[:2]; q = a[:int(.13 * h), :int(.14 * w)].reshape(-1, 3); q = q[looks_like_skin(q) & (q[:, 0] > 200)]
+    if face is None or len(q) < 500: return None
+    swatch = _most_common(q); best = None
+    for f in dict.fromkeys(g['tex']['Diffuse'] for b in C.base for g in b['image'] if 'Diffuse' in g['tex']):
+        x = read_image(f)[::4, ::4, :3].reshape(-1, 3); x = x[looks_like_skin(x) & (x[:, 0] > 200)]
+        if len(x) > 800:
+            c = _most_common(x); n = (np.abs(x - c).max(1) < 8).sum()
+            if np.abs(c - swatch).max() < 16 and n > 500 and (best is None or n > best[0]): best = (n, c)
+    return best[1] if best and best[1].sum() - face.sum() > 75 else None
+
+
 def example_skin_color(C, base_face=None):
     """the character's face skin color in the example face texture"""
+    c = None if base_face else original_skin(C)
+    if c is not None: return c
     f = base_face if base_face and os.path.isfile(base_face) else C.face['files'][0] if C.face else None; c = _face_skin(read_image(f)) if f else None
     return A([250., 226, 210]) if c is None else c
 
@@ -166,6 +182,13 @@ def skin_mask(a, ks, tol=1.):
     # the brownish edge between skin and cloth is skin shadow, so it counts as skin
     r, g, b = a[..., 0], a[..., 1], a[..., 2]; edge = (r > g + 12) & (g > b + 2) & (lab[..., 0] > 30) & (dc < 40) & (r - b < 135)
     for _ in range(3): m = m | (cv2.dilate(m.astype('u1'), np.ones((5, 5), 'u1')) > 0) & edge
+    # small warm spots fully inside skin are nails and creases
+    n, l, st, _ = cv2.connectedComponentsWithStats((~m).astype('u1')); warm = (r > g + 6) & (r > b) & (lab[..., 0] > 30) & (dc < 40)
+    for i in range(1, n):
+        x, y, w, h, area = st[i]
+        if 12 < area < .0008 * m.size and x > 0 and y > 0 and x + w < m.shape[1] and y + h < m.shape[0]:
+            q = l[y:y + h, x:x + w] == i
+            if warm[y:y + h, x:x + w][q].mean() > .8: m[y:y + h, x:x + w] |= q
     return m
 
 
@@ -236,7 +259,7 @@ def part_textures(S, O, tex, materials, tint, settings, log):
         q = SM(-.013, -.003, y) * (1 - SM(.003, .013, y)) * SM(.42, .62, n) * (1 - SM(.135, .160, r / settings['scale'])); md = np.median(c[M], 0); kc = np.minimum(md * .45 + A([120, 122, 142.]), 235); c = c + (kc - c) * (G(q, 1.6) * settings['hair_shine'])[..., None]
     c = compress_highlights(np.clip(c, 0, 255), 205 if rb else 212, settings['bloom'])
     if kl.any():   # body skin is matched to the face; broad painted shadows are removed, fine lines stay
-        w = kl.astype('f4')[..., None]; kc = lambda q: cv2.resize(G(cv2.resize(q, (512, 512), interpolation=cv2.INTER_AREA), 7), (Z, Z)); base = kc(a * w) / np.maximum(kc(np.repeat(w, 3, 2)), 1e-3); rt = 1 + (np.clip(a / np.maximum(base, 1), .70, 1.06) - 1) * .45; rn = np.clip((base / A(ks, 'f4')) / np.maximum(luminance(base / A(ks, 'f4'))[..., None], .1), .92, 1.06); rn = 1 + (rn - 1) * (1 - G(gl, 6)[..., None]); q = np.clip(1 - ao, 0, 1)[..., None]; skin_share = A(kt, 'f4') * rt * rn * (1 - q * .30 * (1 - A([.92, .74, .72], 'f4'))); c = c * (1 - kw) + np.clip(skin_share, 0, 255) * kw
+        w = kl.astype('f4')[..., None]; kc = lambda q: cv2.resize(G(cv2.resize(q, (512, 512), interpolation=cv2.INTER_AREA), 7), (Z, Z)); base = kc(a * w) / np.maximum(kc(np.repeat(w, 3, 2)), 1e-3); rt = 1 + (np.clip(a / np.maximum(base, 1), .70, 1.06) - 1) * .45; rn = np.clip((base / A(ks, 'f4')) / np.maximum(luminance(base / A(ks, 'f4'))[..., None], .1), .92, 1.06); rn = 1 + (rn - 1) * .25 * (1 - G(gl, 6)[..., None]); q = np.clip(1 - ao, 0, 1)[..., None]; skin_share = A(kt, 'f4') * rt * rn * (1 - q * .30 * (1 - A([.92, .74, .72], 'f4'))); c = c * (1 - kw) + np.clip(skin_share, 0, 255) * kw
     kd = materials['hair' if rb else 'cloth']; lm = np.empty((Z, Z, 4), 'f4'); lm[:] = kd['lm']; lp = folds(c, 26, 1.5, .5) * (.70 + .30 * ao); lm[..., 1] *= lp
     if not rb:
         hsv = cv2.cvtColor((np.clip(a, 0, 255) / 255).astype('f4'), cv2.COLOR_RGB2HSV); em = (hsv[..., 0] > 32) & (hsv[..., 0] < 52) & (hsv[..., 1] > .55) & (hsv[..., 2] > .45) & ~kl if settings['metal'] else np.zeros((Z, Z), bool); em = cv2.morphologyEx(em.astype('u1'), cv2.MORPH_OPEN, np.ones((5, 5), 'u1')) > 0; area = em[M].mean()
@@ -247,25 +270,45 @@ def part_textures(S, O, tex, materials, tint, settings, log):
 
 # ---------- iris
 def iris_texture(assembly, log):
-    """the model's iris seen from the front, transferred to the character's iris shape"""
-    ir, S = assembly.iris, assembly.S; lo, hi = ir['box']; z = Z; b = ir['b']; base = np.zeros((z, z, 3), 'f4'); positions = np.zeros((z, z, 2), 'f4'); mask = np.zeros((z, z), bool); disc = None
-    for g, f in ir['parts']:
-        UV = (b['UV'] - lo) / np.maximum(hi - lo, 1e-6) * .92 + .04; f = f[b['P'][f][:, :, 0].mean(1) > 0]; cp = islands(b['P'], f)
-        for k in range(cp.max() + 1):
-            q = f[cp == k]; x = b['P'][np.unique(q)]
-            if disc is None: disc = (x.min(0), x.max(0))
-            p = np.c_[(b['P'][:, 0] - disc[0][0]) / (disc[1][0] - disc[0][0]), (b['P'][:, 1] - disc[0][1]) / (disc[1][1] - disc[0][1]), b['UV']]; w, m = raster(UV, q, z, p); m &= ~mask; t = read_image(g['tex']['Diffuse']).astype('f4') if 'Diffuse' in g['tex'] else None
-            if t is not None: base[m] = sample(t, w[m][:, 2:4])[:, :3]
-            positions[m] = w[m][:, :2]; mask |= m
-    if assembly.iris_s is None: log("The model's iris was not recognised; the example's iris colors are kept."); return fill_outside(base, mask)
-    n = 768; _, ib, _, c, sz = assembly.iris_s[1]; im = np.zeros((n, n, 3), 'f4'); zb = np.full((n, n), -9., 'f4'); ms = np.zeros((n, n), bool); eye = A([a == 'eye' for a, _ in S.meaning])
+    """the model's irises seen from the front, transferred to the character's iris shape; each eye keeps its own color"""
+    ir = assembly.iris; o = np.zeros((Z, Z, 3), 'f4'); done = np.zeros((Z, Z), bool); state = set()
+    for sg, f, *_ in ir['eyes']:
+        c, m, t = _one_iris(assembly, sg, f if len(ir['eyes']) > 1 else f[ir['b']['P'][f][:, :, 0].mean(1) > 0]); m &= ~done; o[m] = c[m]; done |= m; state.add(t)
+    log(' '.join(sorted(state)) + (f' Both eyes have their own iris.' if len(ir['eyes']) > 1 else '')); return np.clip(fill_outside(o, done), 0, 255)
+
+
+def _iris_in_eyeball(im):
+    """some models have whole eyeballs: find the colored disc inside the white as (x, y, radius) in fractions; None when the picture is only iris"""
+    n = len(im); V, U = np.mgrid[0:n, 0:n] / n - .5; ball = np.hypot(U, V) < .47; light = luminance(im); m = ((np.ptp(im, axis=-1) > 60) | (light < .45 * np.quantile(light[ball], .9))) & ball
+    m = cv2.morphologyEx(cv2.morphologyEx(m.astype('u1'), cv2.MORPH_CLOSE, np.ones((25, 25), 'u1')), cv2.MORPH_OPEN, np.ones((9, 9), 'u1')); k, l, st, ce = cv2.connectedComponentsWithStats(m)
+    c = [i for i in range(1, k) if st[i, 4] > .02 * n * n and np.hypot(*(ce[i] / n - .5)) < .2]
+    if not c: return None
+    i = max(c, key=lambda i: st[i, 4]); w, h = st[i, 2] / n, st[i, 3] / n; r = (w + h) / 4
+    return (float((st[i, 0] + st[i, 2] / 2) / n), float((st[i, 1] + st[i, 3] / 2) / n), float(r)) if r < .40 and .7 < w / h < 1.4 else None
+
+
+def _one_iris(assembly, sg, f):
+    ir, S = assembly.iris, assembly.S; b = ir['b']; UV = ir['UV']; base = np.zeros((Z, Z, 3), 'f4'); positions = np.zeros((Z, Z, 2), 'f4'); mask = np.zeros((Z, Z), bool); disc = None; cp = islands(b['P'], f); part = {tuple(t): g for g, q in ir['parts'] for t in q}
+    for k in range(cp.max() + 1):
+        q = f[cp == k]; x = b['P'][np.unique(q)]; tex = part[tuple(q[0])]['tex']
+        if disc is None: disc = (x.min(0), x.max(0))
+        p = np.c_[(b['P'][:, 0] - disc[0][0]) / (disc[1][0] - disc[0][0]), (b['P'][:, 1] - disc[0][1]) / (disc[1][1] - disc[0][1]), b['UV']]; w, m = raster(UV, q, Z, p); m &= ~mask
+        if 'Diffuse' in tex: base[m] = sample(read_image(tex['Diffuse']).astype('f4'), w[m][:, 2:4])[:, :3]
+        positions[m] = w[m][:, :2]; mask |= m
+    if assembly.iris_s is None: return base, mask, "The model's iris was not recognised; the example's iris colors are kept."
+    n = 768; _, ib, _, c, sz = assembly.iris_s[sg]; im = np.zeros((n, n, 3), 'f4'); zb = np.full((n, n), -9., 'f4'); ms = np.zeros((n, n), bool); eye = A([a == 'eye' for a, _ in S.meaning])
     for bi, (bg, j) in enumerate(zip(S.parts, assembly.kind)):
         if j != 'face' or bg['image'] is None: continue
         P, F = bg['P'], bg['F']; m = (np.abs(P[F].mean(1)[:, :2] - c[:2]) < sz[:2] * .6).all(1) & (bg['B'][:, eye].sum(1)[F].mean(1) > .3 if eye.any() else bi == ib)
         if not m.any(): continue
         q = (P[:, :2] - c[:2]) / sz[:2] + .5; w, k = raster(np.clip(q, .0005, .9995), F[m][np.argsort(P[F[m]][:, :, 2].mean(1))], n, np.c_[bg['UV'], P[:, 2]]); k &= w[..., 2] > zb; im[k] = sample(np.asarray(S.image[bg['image']]), w[k][:, :2])[:, :3]; zb[k] = w[k][:, 2]; ms |= k
-    if ms.mean() < .2: log("The model's iris is too small to transfer; the example's iris colors are kept."); return fill_outside(base, mask)
-    im = fill_outside(im, ms); x = np.clip(positions, 0, .999); g = cv2.remap(im, (x[..., 0] * (n - 1)).astype('f4'), (x[..., 1] * (n - 1)).astype('f4'), cv2.INTER_CUBIC); g = np.where(mask[..., None], g, 0); highlight = (base.min(-1) > 215) & mask; g = np.where(highlight[..., None], base, g); log("The model's iris was transferred to the character's iris shape"); return np.clip(fill_outside(g, mask), 0, 255)
+    if ms.mean() < .2: return base, mask, "The model's iris is too small to transfer; the example's iris colors are kept."
+    im = fill_outside(im, ms); x = np.clip(positions, 0, .999); at = _iris_in_eyeball(im)
+    if at: cx, cy, r = at; x = A([cx, cy], 'f4') + (x - .5) * 2 * r
+    v = x - (A([at[0], at[1]], 'f4') if at else .5); l = np.linalg.norm(v, axis=-1, keepdims=True); top = at[2] * .97 if at else .495; x = np.where(l > top, x - v + v * top / np.maximum(l, 1e-6), x)   # the corners of the mesh repeat the rim
+    g = cv2.remap(im, (x[..., 0] * (n - 1)).astype('f4'), (x[..., 1] * (n - 1)).astype('f4'), cv2.INTER_CUBIC); highlight = (base.min(-1) > 215) & mask
+    if highlight.sum() < .2 * mask.sum(): g = np.where(highlight[..., None], base, g)
+    return g, mask, "The model's iris was transferred to the character's iris shape."
 
 
 # ---------- face
@@ -311,10 +354,24 @@ def _blend_face(t, eyes, hair, log):
 def _tint_face(t, target, log):
     """shift the face skin to the chosen skin color, so face, neck and body match; eye whites, brows, lashes and mouth pieces keep their colors"""
     base = _face_skin(t)
+    if target is not None and base is not None and sum(target) - base.sum() > 75: return _untan_face(t, base, A(target, 'f4'), log)
     if target is None or base is None or np.abs(A(target, float) - base).max() < 4: return t
     V, U = np.mgrid[0:Z, 0:Z].astype('f4') / Z; lum = luminance(t); warm = t[..., 0] / np.maximum(t[..., 2], 1); rb = base[0] / base[2] - 1
     swatch = ((V < .185) & (U < .14)) | ((V < .135) & (U > .57)); w = SM(1 + .25 * rb, 1 + .6 * rb, warm) * SM(.30, .48, lum / luminance(base)) * ~(swatch & (np.abs(t / np.maximum(lum, 1)[..., None] - base / luminance(base)).max(-1) > .12))
     log(f'Face skin shifted from {base.astype(int).tolist()} to {A(target).astype(int).tolist()}'); return np.clip(t * (1 + (A(target, 'f4') / base - 1) * G(w, 1)[..., None]), 0, 255)
+
+
+def _untan_face(t, base, target, log):
+    """a repainted tan has a strong dark rim: replace its broad color with the target and keep only lips, nose, eyelids and fine lines"""
+    V, U = np.mgrid[0:Z, 0:Z].astype('f4') / Z; warm = t[..., 0] / np.maximum(t[..., 2], 1); lum = luminance(t); inside = (V > .17) & (V < .90) & (U > .05) & (U < .95)
+    m = ((warm > 1.44) & (lum > 60) & inside).astype('u1'); n, lab, st, _ = cv2.connectedComponentsWithStats(cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (Z // 9, Z // 9))))
+    if n < 2: return t
+    oval = (lab == 1 + int(np.argmax(st[1:, 4]))).astype('u1'); c, _ = cv2.findContours(oval, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE); oval = cv2.fillPoly(np.zeros_like(oval), [cv2.convexHull(np.concatenate(c))], 1); rim = SM(1.28, 1.0, np.hypot((U - .5) / .33, (V - .46) / .235)); oval = oval > 0
+    skin = oval & (warm > 1.3) & (lum > 60); w = skin.astype('f4'); broad = G(t * w[..., None], 26) / np.maximum(G(w, 26), 1e-3)[..., None]
+    detail = np.clip(t / np.maximum(broad, 1), .45, 1.12); strength = SM(.02, .14, 1 - detail.min(-1)); detail = 1 + (detail - 1) * (.35 + .65 * strength)[..., None]
+    even = luminance(detail)[..., None]; red = (SM(.0, .10, detail[..., 0] - detail[..., 1]) * SM(.47, .43, V))[..., None]; detail = detail * red + (1 - (1 - even) * .6) * (1 - red)   # yellowish eyelid shade becomes neutral, lips stay red
+    c = target * (1 + (detail - 1) * rim[..., None]); o = G((~oval & (V > .6) & (warm > 1.75) & (warm < 2.4) & (lum > 105)).astype('f4'), 1)[..., None]; t = t * (1 - o) + target * np.clip(lum / luminance(base), .6, 1)[..., None] * o
+    a = G(w, 1.2)[..., None] * oval[..., None]; log(f'Face: the example has a repainted tan {base.astype(int).tolist()}; the original skin {target.astype(int).tolist()} is restored'); return np.clip(t * (1 - a) + c * a, 0, 255)
 
 
 def face_texture(S, C, assembly, settings, log):

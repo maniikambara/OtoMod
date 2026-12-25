@@ -44,7 +44,7 @@ class Skeleton:
         s._find_body(); s._joint_estimates(); s._profile()
 
     def _find_fingers(s, b):
-        """the fifteen finger bones are always numbered in sequence: thumb, index, middle, ring, pinky"""
+        """the fifteen finger bones are usually numbered in sequence: thumb, index, middle, ring, pinky; some characters store the thumbs elsewhere"""
         D, P = b['D'], b['P']; u = np.unique(np.concatenate([g['F'] for g in b['image']])); D, P = D[u], P[u]; m = D.sum(0); c = (D.T @ P) / np.maximum(m, 1e-9)[:, None]; o = {}; tot = 0
         for sd, sg in (('L', 1), ('R', -1)):
             best = None; x = c[:, 0] * sg
@@ -59,9 +59,34 @@ class Skeleton:
                 if np.nanmax(np.nanstd(c[k][m[k] > .3], 0)) > .06: continue
                 score = ascending + np.nanmin(g) * 4
                 if best is None or score > best[0]: best = (score, i)
-            if best is None: return []
+            if best is None:
+                split = s._fingers_with_separate_thumb(m, c, x)
+                if split is None: return []
+                tot += split[0]; o[sd] = split[1]; continue
             tot += best[0]; o[sd] = {j: [best[1] + 3 * n + q for q in range(3)] for n, j in enumerate(FINGERS)}
         return [((tot, o))]
+
+    def _fingers_with_separate_thumb(s, m, c, x):
+        """four fingers in sequence (twelve bones) plus the three-bone chain nearest to the index finger, for one hand"""
+        def outward(k): t, y = x[k].reshape(-1, 3), c[k, 1].reshape(-1, 3); return (np.diff(t, axis=1) > 0).sum() + (np.diff(y, axis=1) < 0).sum()
+        best = None; n = len(m)
+        for i in range(n - 11):
+            k = np.arange(i, i + 12)
+            if (m[k] <= .3).any() or x[k].min() < .12 or c[k].std(0).max() > .06 or outward(k) < 14: continue
+            roots = c[k[::3]]; step = np.linalg.norm(np.diff(roots, axis=0), axis=1)
+            if step.max() > .06: continue
+            score = outward(k) + x[k].min() * 4
+            if best is None or score > best[0]: best = (score, i)
+        if best is None: return None
+        i = best[1]; root = c[i]; pinky = c[i + 9]; thumb = None
+        for j in range(n - 2):
+            k = np.arange(j, j + 3)
+            if (j + 2 >= i and j < i + 12) or (m[k] <= .3).any(): continue
+            length = np.linalg.norm(np.diff(c[k], axis=0), axis=1); d = np.linalg.norm(c[k] - root, axis=1).max()
+            if d > .13 or length.min() < .008 or length.max() > .06 or not (np.diff(c[k, 1]) < 0).all() or np.linalg.norm(c[k[2]] - pinky) < np.linalg.norm(c[k[2]] - root): continue
+            if thumb is None or d < thumb[0]: thumb = (d, j)
+        if thumb is None: return None
+        starts = [thumb[1], i, i + 3, i + 6, i + 9]; return best[0], {f: [a, a + 1, a + 2] for f, a in zip(FINGERS, starts)}
 
     def _main_bone(s, m, drop=(), middle=None):
         w = s.D[m].sum(0).astype(float); w[[x for x in drop if x is not None]] = 0
@@ -88,16 +113,16 @@ class Skeleton:
                 s.v['toe', sd] = j
             w = s._neighbour_bones(s.v['calf', sd], [s.v['foot', sd]]); w[(s.c[:, 1] < T['knee'][1]) | (s.c[:, 0] * sg < 0)] = 0; q = s.D[(t > .55) & (t < .95) & (r < .10 * k)].sum(0); w = w * (q > .1 * q.max()); s.v['thigh', sd] = int(w.argmax())
         lim = [x for x in s.v.values()] + jr; tg = np.abs(P[:, 0]) < .09 * k; y = P[:, 1]; hy, by, ly, ky = T['hip'][1], T['shoulder'][1], T['neck'][1], T['head'][1]
-        s.v['head', ''] = s._main_bone(y > ky + .10 * k, lim, .06 * k); lim.append(s.v['head', '']); low = list(np.where((s.c[:, 1] < by) | (s.c[:, 1] > ky + .04 * k))[0]); s.v['neck', ''] = s._main_bone(tg & (y > (by + ly) / 2 + .012 * k) & (y < (ly + ky) / 2) & (np.hypot(P[:, 0], P[:, 2] - T['neck'][2]) < .048 * k), lim + low, .03); lim.append(s.v['neck', ''])
-        s.v['chest', ''] = s._main_bone(tg & (y > by - .06 * k) & (y < by + .01 * k), lim, .03)
+        s.v['head', ''] = s._main_bone(y > ky + .10 * k, lim, .06 * k); lim.append(s.v['head', '']); core = tg & (np.abs(P[:, 2] - T['neck'][2]) < .125 * k)   # close to the body, so a scarf or backpack is not taken for the chest
+        s.v['chest', ''] = s._main_bone(core & (y > by - .06 * k) & (y < by + .01 * k), lim, .03 * k); low = list(np.where((s.c[:, 1] < by) | (s.c[:, 1] > ky + .04 * k))[0]); s.v['neck', ''] = s._main_bone(tg & (y > (by + ly) / 2 + .012 * k) & (y < (ly + ky) / 2) & (np.hypot(P[:, 0], P[:, 2] - T['neck'][2]) < .048 * k), [*lim, s.v['chest', ''], *low], .03 * k); lim.append(s.v['neck', ''])
         for sd in 'LR':
-            sg = 1 if sd == 'L' else -1; w = s._neighbour_bones(s.v['upper_arm', sd], [*lim, s.v['chest', '']]); w[(s.c[:, 0] * sg < .02 * k) | (s.c[:, 0] * sg > T['shoulder'][0] + .03 * k) | (s.c[:, 1] < by - .10 * k)] = 0
+            sg = 1 if sd == 'L' else -1; w = s._neighbour_bones(s.v['upper_arm', sd], [*lim, s.v['chest', '']]); w[(s.c[:, 0] * sg < .02 * k) | (s.c[:, 0] * sg > T['shoulder'][0] + .010 * k) | (s.c[:, 1] < by - .10 * k)] = 0
             if w.max() > .5: s.v['clavicle', sd] = int(w.argmax())
         s._mirror(k); lim += [s.v[x] for x in s.v if x[0] == 'clavicle']; w = np.minimum(s._neighbour_bones(s.v['thigh', 'L'], lim), s._neighbour_bones(s.v['thigh', 'R'], lim)); w[(np.abs(s.c[:, 0]) > .05 * k)] = 0; s.v['pelvis', ''] = int(w.argmax()) if w.max() > .05 else s._main_bone(tg & (np.abs(y - hy - .04 * k) < .04 * k), lim, .04)
         # spine bones: owners of horizontal slices from hips to chest, bottom to top
         s.spine = [s.v['pelvis', '']]
         for h in np.linspace(hy + .06 * k, by - .03 * k, 14):
-            q = s._main_bone(tg & (np.abs(y - h) < .015 * k) & (np.abs(P[:, 2]) < .13 * k), [], .03)
+            q = s._main_bone(tg & (np.abs(y - h) < .015 * k) & (np.abs(P[:, 2]) < .13 * k), [], .03 * k)
             if q is not None and q not in s.spine and q not in lim and s.D[tg & (np.abs(y - h) < .015 * k)][:, q].sum() > .30 * (tg & (np.abs(y - h) < .015 * k)).sum(): s.spine.append(q)
         if s.v['chest', ''] in s.spine: s.spine.remove(s.v['chest', ''])
         s.spine.append(s.v['chest', ''])

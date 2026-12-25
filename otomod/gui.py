@@ -11,6 +11,7 @@ TEXT, MUTED = ('#23241f', '#eceae4'), ('#5f6058', '#a9aaa4')
 ACCENT, ACCENT_HOVER, ON_ACCENT = ('#9c3a22', '#e0805f'), ('#7f2d19', '#ea967a'), ('#ffffff', '#241712')
 FIELD_BORDER, SELECTED, FOCUS = ('#85827a', '#84888e'), ('#e9b9a6', '#8a4632'), ('#23241f', '#f4f2ec')   # field border is at least 3:1 against the page; then the selected tab and the focus ring
 CONTROL, CONTROL_HOVER = ('#e6e3db', '#383b3f'), ('#d8d4c9', '#454950')
+VIEWS = {'model': 'Source model', 'example': 'Example mod'}
 PROJECTS, WORK = os.path.join(HERE, 'projects'), os.path.join(HERE, 'work')
 KINDS = {'body': 'Body and outfit', 'hair': 'Hair', 'accessory': 'Head accessory (rigid)', 'neck': 'Neck', 'face': 'Face (texture only)', 'skip': 'Do not use'}
 BODY_TYPES = ('Automatic', 'Small female', 'Medium female', 'Tall female', 'Medium male', 'Tall male')
@@ -19,7 +20,7 @@ TABS = ('Full body', 'Head', 'Run test', 'Process log')
 # key, label, minimum, maximum, default, hint
 SLIDERS = {
     'Shape': [('head', 'Head and hair size', .85, 1.15, 1, 'Raise it if the game face pokes through the hair.'), ('width', 'Torso width', .85, 1.15, 1, ''), ('arm', 'Arm thickness', .8, 1.2, 1, ''), ('leg', 'Leg thickness', .8, 1.2, 1, ''), ('shoe', 'Shoe size', .8, 1.2, 1, ''), ('heel', 'Heel height', .8, 1.3, 1, 'The soles stay on the ground.'), ('outline', 'Outline thickness', 0, 1.5, .9, '')],
-    'Motion': [('cloth_sway', 'Cloth sway', 0, .6, .25, 'Lower it if the skirt cuts into the thighs.'), ('hair_sway', 'Hair sway', 0, .6, .22, '')],
+    'Motion': [('hang', 'Hanging sleeves and hair', 0, 1, 1, 'Long sleeves and hair hang down naturally. 0 keeps the pose of the model.'), ('cloth_sway', 'Cloth sway', 0, .6, .25, 'Lower it if the skirt cuts into the thighs.'), ('hair_sway', 'Hair sway', 0, .6, .22, '')],
     'Texture': [('folds', 'Fold contrast', 0, 1.5, .8, ''), ('shadow', 'Corner shading', 0, 1, .55, ''), ('saturation', 'Color saturation', .7, 1.4, 1.05, ''), ('bloom', 'White brightness', .2, 1, .55, 'Lower it if whites glare in game.'), ('skin', 'Skin color range', .4, 2, 1, 'Raise it if some skin is not matched. Lower it if cloth changes too.'), ('hair_shine', 'Hair shine', 0, 1, .28, ''), ('makeup', 'Eye makeup and face marks', 0, 1.2, .9, '')]}
 
 
@@ -30,7 +31,7 @@ class App(ctk.CTk):
     def __init__(s):
         super().__init__(fg_color=BACKGROUND); s.title('OtoMod'); s._fit_window(); s.queue_out = queue.Queue(); s.job = None; s.cancelled = False; s.result = None; s.info = None; s.kind = []; s.previews = {}; s.proceed = False; s.skin = None; s.inspected_inputs = None; s.job_stage = ''; s.loaded = {}
         s.grid_columnconfigure(1, weight=1); s.grid_rowconfigure(0, weight=1); s._build_sidebar(); s.content = ctk.CTkFrame(s, fg_color='transparent'); s.content.grid(row=0, column=1, sticky='nsew', padx=24, pady=(20, 8)); s.content.grid_columnconfigure(0, weight=1); s.content.grid_rowconfigure(0, weight=1)
-        s.pages = {'materials': s._build_materials(), 'parts': s._parts(), 'adjust': s._build_adjust(), 'result': s._build_results()}; s._build_bottom_bar(); s.show('materials'); s.after(80, s._poll); s.protocol('WM_DELETE_WINDOW', s._close); s.after(200, s._check_tools)
+        s.pages = {'materials': s._build_materials(), 'preview': s._build_preview(), 'parts': s._parts(), 'adjust': s._build_adjust(), 'result': s._build_results()}; s._build_bottom_bar(); s.show('materials'); s.after(80, s._poll); s.protocol('WM_DELETE_WINDOW', s._close); s.after(200, s._check_tools)
         s.bind('<Control-s>', lambda e: s.save_project(True)); s.bind('<Control-o>', lambda e: s.load_project())
 
     def _fit_window(s):
@@ -65,10 +66,10 @@ class App(ctk.CTk):
     def label(s, p, t='', n=13, bold=False, redup=False, **k): return ctk.CTkLabel(p, text=t, font=ui_font(n, bold), text_color=MUTED if redup else TEXT, anchor=k.pop('anchor', 'w'), justify='left', **k)
 
     def _build_sidebar(s):
-        f = ctk.CTkFrame(s, fg_color=PANEL, corner_radius=0, width=200); f.grid(row=0, column=0, rowspan=2, sticky='ns'); f.grid_propagate(False); f.grid_columnconfigure(0, weight=1); f.grid_rowconfigure(6, weight=1); s.label(f, 'OtoMod', 20, True).grid(row=0, column=0, sticky='w', padx=20, pady=(22, 18)); s.nav = {}
-        for i, (k, t) in enumerate((('materials', 'Inputs'), ('parts', 'Model parts'), ('adjust', 'Adjustments'), ('result', 'Result'))):
+        f = ctk.CTkFrame(s, fg_color=PANEL, corner_radius=0, width=200); f.grid(row=0, column=0, rowspan=2, sticky='ns'); f.grid_propagate(False); f.grid_columnconfigure(0, weight=1); f.grid_rowconfigure(7, weight=1); s.label(f, 'OtoMod', 20, True).grid(row=0, column=0, sticky='w', padx=20, pady=(22, 18)); s.nav = {}
+        for i, (k, t) in enumerate((('materials', 'Inputs'), ('preview', 'Preview'), ('parts', 'Model parts'), ('adjust', 'Adjustments'), ('result', 'Result'))):
             b = ctk.CTkButton(f, text=t, command=lambda k=k: s.show(k), anchor='w', height=38, corner_radius=6, font=ui_font(14), fg_color='transparent', hover_color=CONTROL, text_color=TEXT); s._keyable(b); b.grid(row=i + 1, column=0, sticky='ew', padx=10, pady=2); s.nav[k] = b
-        s.button(f, 'Open project', s.load_project).grid(row=7, column=0, sticky='ew', padx=14, pady=4); s.button(f, 'Save project', lambda: s.save_project(True)).grid(row=8, column=0, sticky='ew', padx=14, pady=(4, 18))
+        s.button(f, 'Open project', s.load_project).grid(row=8, column=0, sticky='ew', padx=14, pady=4); s.button(f, 'Save project', lambda: s.save_project(True)).grid(row=9, column=0, sticky='ew', padx=14, pady=(4, 18))
 
     def _build_bottom_bar(s):
         f = ctk.CTkFrame(s, fg_color=PANEL, corner_radius=0, height=76); f.grid(row=1, column=1, sticky='ew'); f.grid_columnconfigure(0, weight=1); s.status = s.label(f, 'Fill in the inputs, then press Build mod.', 13, wraplength=470); s.status.grid(row=0, column=0, sticky='ew', padx=24, pady=(14, 2)); s.bar = ctk.CTkProgressBar(f, height=6, corner_radius=3, fg_color=TRACK, progress_color=ACCENT); s.bar.set(0); s.bar.grid(row=1, column=0, sticky='ew', padx=24, pady=(2, 16))
@@ -77,7 +78,7 @@ class App(ctk.CTk):
     def show(s, k):
         for n, h in s.pages.items(): h.grid(row=0, column=0, sticky='nsew') if n == k else h.grid_forget()
         for n, b in s.nav.items(): b.configure(fg_color=CONTROL if n == k else 'transparent', font=ui_font(14, n == k))
-        s.current = k; s.after(60, s._redraw)
+        s.current = k; s.after(60, s._redraw); k == 'preview' and s._load_views()
 
     def _heading(s, h, t, d=''):
         s.label(h, t, 20, True).grid(row=0, column=0, columnspan=4, sticky='w')
@@ -103,6 +104,77 @@ class App(ctk.CTk):
         elif k == 'blender': f = filedialog.askopenfilename(filetypes=[('blender.exe', 'blender.exe')])
         else: f = filedialog.askdirectory(initialdir=d)
         if f: s.v[k].set(os.path.normpath(f)); k == 'model' and not s.v['mod'].get() and s.v['mod'].set(re.sub(r'[_\W]+', ' ', os.path.splitext(os.path.basename(f))[0]).strip().title())
+
+    # ---------- preview page
+    def _build_preview(s):
+        h = ctk.CTkFrame(s.content, fg_color='transparent'); h.grid_columnconfigure((0, 1), weight=1, uniform='view'); h.grid_rowconfigure(3, weight=1); s._heading(h, 'Preview', 'Drag to turn both characters, scroll to zoom, drag with the right button to move. On the keyboard: arrow keys turn, plus and minus zoom, Home resets.'); s.view = {}; s.camera = dict(turn=0., tilt=0., zoom=1., shift=[0., 0.]); s._still = None
+        for i, (k, t) in enumerate(VIEWS.items()):
+            gap = (0, 7) if i == 0 else (7, 0); s.label(h, t, 15, True).grid(row=2, column=i, sticky='w', padx=gap, pady=(0, 6))
+            f = s.focus_ring(h, lambda f: ctk.CTkLabel(f, text='', font=ui_font(13), text_color=MUTED, fg_color=PANEL, corner_radius=8, wraplength=300), {'<Left>': lambda w: s._turn(-15), '<Right>': lambda w: s._turn(15), '<Up>': lambda w: s._turn(0, -10), '<Down>': lambda w: s._turn(0, 10), '<plus>': lambda w: s._zoom(1.2), '<equal>': lambda w: s._zoom(1.2), '<KP_Add>': lambda w: s._zoom(1.2), '<minus>': lambda w: s._zoom(1 / 1.2), '<KP_Subtract>': lambda w: s._zoom(1 / 1.2), '<Home>': lambda w: s._reset_view()}); f.grid(row=3, column=i, sticky='nsew', padx=gap); f.grid_rowconfigure(0, weight=1); w = f.content; w.grid(sticky='nsew'); w.configure(cursor='fleur')
+            c = s.label(h, '', 12, redup=True, wraplength=380); c.grid(row=4, column=i, sticky='nw', padx=gap, pady=(6, 0)); s.view[k] = dict(widget=w, caption=c, scene=None, loaded=None, process=None)
+            w.bind('<ButtonPress>', s._grab_view); w.bind('<B1-Motion>', lambda e: s._drag_view(e)); w.bind('<B3-Motion>', lambda e: s._drag_view(e, True)); w.bind('<MouseWheel>', lambda e: s._zoom(1.15 ** (e.delta / 120)))
+        f = ctk.CTkFrame(h, fg_color='transparent'); f.grid(row=5, column=0, columnspan=2, sticky='w', pady=(10, 4)); [s.button(f, t, lambda d=d: s._face_view(d), width=80).pack(side='left', padx=(0, 8)) for t, d in (('Front', 0), ('Side', 90), ('Back', 180))]; s.button(f, 'Reset view', s._reset_view, width=100).pack(side='left'); return h
+
+    def _load_views(s):
+        """read each input in its own process; an input that has not changed is not read again"""
+        for k, v in s.view.items():
+            f = s.v[k].get().strip(); ready = os.path.isfile(f) if k == 'model' else os.path.isdir(f)
+            if not ready: v['process'] and v['process'].kill(); v.update(scene=None, loaded=None, process=None); v['caption'].configure(text=''); s._view_text(k, {'model': 'Choose a source model on the Inputs page.', 'example': 'Choose an example mod folder on the Inputs page.'}[k]); continue
+            from core.viewer import cache_file
+            folder = os.path.join(WORK, 'previews'); os.makedirs(folder, exist_ok=True); c = cache_file(k, f, folder)
+            if v['loaded'] == c: continue
+            v['process'] and v['process'].kill(); v.update(scene=None, loaded=c, process=None); v['caption'].configure(text=''); s._view_text(k, f'Reading the {VIEWS[k].lower()}. Large files take about ten seconds.')
+            if not os.path.isfile(c):
+                py = os.path.join(os.path.dirname(sys.executable), 'python.exe'); py = py if os.path.isfile(py) else sys.executable; v['process'] = subprocess.Popen([py, '-X', 'utf8', '-m', 'core.viewer', k, f, c], cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding='utf-8', errors='replace', creationflags=0x08000000)
+            s.after(60, lambda k=k, c=c: s._wait_view(k, c))
+
+    def _wait_view(s, k, c):
+        v = s.view[k]; p = v['process']
+        if v['loaded'] != c: return
+        if p and p.poll() is None: s.after(150, lambda: s._wait_view(k, c)); return
+        v['process'] = None
+        if p and p.returncode: v['loaded'] = None; s._view_text(k, (p.stdout.read().strip().splitlines() or ['This file could not be read.'])[-1]); return
+        try:
+            from core.viewer import Scene, njit
+            if njit is None: raise RuntimeError('The preview needs the numba package: pip install numba')
+            v['scene'] = Scene(c); v['caption'].configure(text=v['scene'].title + ('. The face is part of the game, so it is not in the mod.' if k == 'example' else '')); s._trim_views(); s._draw_view(k)
+        except Exception as e: v['loaded'] = None; s._view_text(k, f'The preview could not be shown: {e}')
+
+    def _trim_views(s, keep=12):
+        """keep only the newest preview files"""
+        f = sorted(glob.glob(os.path.join(glob.escape(os.path.join(WORK, 'previews')), '*.npz')), key=os.path.getmtime, reverse=True); shown = {v['loaded'] for v in s.view.values()}
+        for x in f[keep:]:
+            try: x in shown or os.remove(x)
+            except OSError: pass
+
+    def _view_text(s, k, t): s.view[k]['widget'].configure(image=None, text=t)
+
+    def _draw_view(s, k, smooth=True):
+        v = s.view[k]; w = v['widget']; q = s._scaling(); W, H = int(w.winfo_width() - 12 * q), int(w.winfo_height() - 12 * q)
+        if v['scene'] is None or W < 50 or H < 50: return
+        c = s.camera; bg = PANEL[ctk.get_appearance_mode() == 'Dark']; im = v['scene'].render(W, H, c['turn'], c['tilt'], c['zoom'], c['shift'], [int(bg[i:i + 2], 16) for i in (1, 3, 5)], smooth); p = ctk.CTkImage(im, size=(W / q, H / q)); w.configure(image=p, text=''); w.photo = p
+
+    def _move_view(s):
+        """a quick picture while moving, a smooth one when it stops"""
+        if s._still: s.after_cancel(s._still)
+        [s._draw_view(k, False) for k in VIEWS]; s._still = s.after(180, s._settle_view)
+
+    def _settle_view(s): s._still = None; s.current == 'preview' and [s._draw_view(k) for k in VIEWS]
+
+    def _grab_view(s, e): s._mouse = (e.x_root, e.y_root); e.widget.focus_set()
+
+    def _drag_view(s, e, move=False):
+        x, y = e.x_root - s._mouse[0], e.y_root - s._mouse[1]; s._mouse = (e.x_root, e.y_root); c = s.camera; h = max(200, s.view['model']['widget'].winfo_height())
+        if move: c['shift'][0] += x / h / c['zoom']; c['shift'][1] -= y / h / c['zoom']; s._move_view()
+        else: s._turn(x * .5, y * .4)
+
+    def _turn(s, a, b=0): c = s.camera; c['turn'] = (c['turn'] + a) % 360; c['tilt'] = min(85, max(-85, c['tilt'] + b)); s._move_view()
+
+    def _zoom(s, f): s.camera['zoom'] = min(15, max(.5, s.camera['zoom'] * f)); s._move_view()
+
+    def _face_view(s, d): s.camera.update(turn=float(d), tilt=0.); s._move_view()
+
+    def _reset_view(s): s.camera.update(turn=0., tilt=0., zoom=1., shift=[0., 0.]); s._move_view()
 
     # ---------- parts page
     def _parts(s):
@@ -160,6 +232,7 @@ class App(ctk.CTk):
             if W < 50 or H < 50: return
             f = min(W / im.width, H / im.height); c = ctk.CTkImage(im, size=(int(im.width * f), int(im.height * f))); w.configure(image=c, text=''); w.photo = c
         if s.current == 'parts': fit(s.source_view, 'source')
+        if s.current == 'preview': [s._draw_view(k) for k in VIEWS]
         if s.current == 'result':
             p = s.tab_bar.get()
             if p == 'Process log': s.result_view.grid_forget(); s.log.grid(row=2, column=0, sticky='nsew')
@@ -269,7 +342,7 @@ class App(ctk.CTk):
 
     def _close(s):
         if s.job and not messagebox.askyesno('Close OtoMod?', 'A mod is being built. Stop it and close?', parent=s): return
-        s.cancel_job(); s.destroy()
+        s.cancel_job(); [v['process'] and v['process'].kill() for v in s.view.values()]; s.destroy()
 
 
 if __name__ == '__main__':

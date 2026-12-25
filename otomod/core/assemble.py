@@ -4,10 +4,12 @@ from .base import *
 from .source import FINGERS
 from .skeleton import ARM, LEG
 from . import skullcap
+from .feet import flatten_feet
+from .hanging import let_hang, cape_chains, cape_weights
 
 KINDS = ('body', 'hair', 'accessory', 'neck', 'face', 'skip')
 EYE_CENTERS = {'Small female': [.0400, 1.1060, .0860], 'Medium female': [.0403, 1.3820, .0910], 'Tall female': [.0400, 1.5840, .1035], 'Medium male': [.0400, 1.5000, .1150], 'Tall male': [.0400, 1.6750, .0600]}
-DEFAULTS = dict(head=1.0, width=1.0, arm=1.0, leg=1.0, shoe=1.0, heel=1.0, cloth_sway=.25, hair_sway=.22, collar_lift=.0025, outline=.9)
+DEFAULTS = dict(head=1.0, width=1.0, arm=1.0, leg=1.0, shoe=1.0, heel=1.0, hang=1.0, cloth_sway=.25, hair_sway=.22, collar_lift=.0025, outline=.9)
 
 
 def bone_groups(S):
@@ -43,6 +45,7 @@ def guess_kinds(S, log=print):
 class Assembly:
     def __init__(s, S, C, R, kind, settings=None, log=print):
         s.S, s.C, s.R, s.kind, s.log = S, C, R, kind, log; s.a = {**DEFAULTS, **(settings or {})}; s.ar, s.depth, s.jn = bone_groups(S); s.O = []; s.k = R.H / 1.318
+        flatten_feet(S, kind, log); s.strands = let_hang(S, kind, s.ar, s.depth, s.jn, s._source_ground(), s.a['hang'], log)
         s._find_slots(); s._find_iris(); s._find_neck(); s._build_transforms(); s._pair_tails(); s._transfer(); s._assemble()
 
     # ---------- material from the example mod
@@ -115,20 +118,27 @@ class Assembly:
             # the difference in shoulder width is spread in proportion over the chest, so fabric panels widen together with the skin
             near = sm(T['shoulder'][1] - .20 * s.k, T['shoulder'][1] - .06 * s.k, ty) * (1 - sm(T['neck'][1] - .045 * s.k, T['neck'][1] + .02 * s.k, ty)); r = np.abs(P[:, 0]) / ba[0]; x = x + np.sign(x) * (T['shoulder'][0] - ba[0] * sk * a['width']) * np.where(r < 1, r, 1) * near
             return np.c_[x, ty, np.interp(y, ys, zt) + (P[:, 2] - np.interp(y, ys, zs)) * sk]
-        s.torso = torso; s.M = {}; tn = s.ground = float(s._example_ground()); ts = min(b['P'][np.unique(b['F'])][:, 1].min() for b, j in zip(S.parts, s.kind) if j not in ('skip', 'face') and len(b['F']))
+        s.torso = torso; s.M = {}; tn = s.ground = float(s._example_ground()); ts = s._source_ground()
         leg_offsets = s._leg_gap(ts)
         for sd, sg in (('L', 1), ('R', -1)):
             m = A([sg, 1, 1.]); c = lambda k: T[k] * m + A([sg * leg_offsets.get(k, 0), 0, 0]); pg, bt, tp = q('thigh', sd), q('calf', sd), q('foot', sd); hp = c('hip').copy(); hp[0] += .5 * (pg[0] * sk - hp[0]); g = sk * a['leg']; sf = sk * a['shoe']
             tk = c('leg').copy(); hy = np.clip((tk[1] - tn) / ((tp[1] - ts) * sf), 1, 1.22) * a['heel']; tk[1] = tn + (tp[1] - ts) * sf * hy; s.M['thigh', sd] = segment_map(pg, bt, hp, c('knee'), g); s.M['calf', sd] = segment_map(bt, tp, c('knee'), tk, g)
             j = q('toe', sd); ps = lambda v: np.arctan2(v[0], v[2]); u = (j - tp) if j is not None else A([0, 0, 1.]); w = (T['fingers'] - T['leg']) * m; d = np.clip(ps(w) - ps(u), -.35, .35); cs, sn = np.cos(d), np.sin(d); Rt = A([[cs, 0, sn], [0, 1, 0], [-sn, 0, cs]]); Mf = np.diag([sf, sf * hy, sf]) @ Rt; s.M['foot', sd] = s.M['toe', sd] = (Mf, tk - Mf @ tp)
             la, lb, tg = q('upper_arm', sd), q('forearm', sd), q('hand', sd); g = sk * a['arm']; s.M['upper_arm', sd] = segment_map(la, lb, c('shoulder'), c('elbow'), g); s.M['forearm', sd] = segment_map(lb, tg, c('elbow'), c('hand'), g); m_ = segment_map(lb, tg, c('elbow'), c('hand'), sk, L=sk)[0]; s.M['hand', sd] = (m_, c('hand') - m_ @ tg)
+            # the palm is turned as a whole so that the finger roots meet the character's, instead of pulling every finger there on its own
+            roots = [(q(f'{jr}0', sd), A(s.R.v['joint', sd, s.R.fingers[sd][jr][0]][0]), 1. if jr != 'thumb' else .5) for jr in FINGERS if q(f'{jr}0', sd) is not None]
+            if len(roots) >= 4:
+                u, v, w = A([x[0] for x in roots]) - tg, A([x[1] for x in roots]) - c('hand'), A([x[2] for x in roots])[:, None]; a_, _, b_ = np.linalg.svd((v * w).T @ u); turn = a_ @ np.diag([1, 1, np.sign(np.linalg.det(a_ @ b_))]) @ b_; size = np.clip((w * (u @ turn.T) * v).sum() / (w * u * u).sum(), sk * .88, sk * 1.12); m0 = m_; m_ = turn * size
+                dg = np.degrees(np.arccos(np.clip((np.trace(turn @ np.linalg.inv(m0 / np.cbrt(np.linalg.det(m0)))) - 1) / 2, -1, 1))); s.M['hand', sd] = (m_, c('hand') - m_ @ tg); s.log(f'Palm {sd} turned {dg:.0f} degrees to the character, size x{size / sk:.2f}, finger roots within {np.linalg.norm(u @ m_.T - v, axis=1).max() * 1000:.0f} mm')
             for jr in FINGERS:
                 p = [q(f'{jr}{i}', sd) for i in range(3)]; vg = s.R.fingers[sd][jr]; t = s.R.v['joint', sd, vg[0]]
                 if any(x is None for x in p): continue
                 p.append(p[2] + (p[2] - p[1]) * .85)
                 # example finger joints are used only when plausible next to the moved hand
                 h = [m_ @ x + s.M['hand', sd][1] for x in p]
-                if max(np.linalg.norm(x - y) for x, y in zip(h, t)) > .045: s.log(f'Finger {jr} {sd} keeps the hand shape of the model.'); t = h
+                turn = np.degrees(np.arccos(np.clip(unit(h[2] - h[0]) @ unit(A(t[2]) - t[0]), -1, 1)))
+                if np.linalg.norm(h[0] - t[0]) > .05 or turn > 70:   # a curled finger is straightened to the character's joints, or it would bend around the wrong points
+                     s.log(f'Finger {jr} {sd} keeps the hand shape of the model.'); t = h
                 for i in range(3): s.M[f'{jr}{i}', sd] = segment_map(p[i], p[i + 1], t[i], t[i + 1], sk * .97) if np.linalg.norm(p[i + 1] - p[i]) > 1e-4 else s.M['hand', sd]
         # head: the model's eye point lands exactly on the character's eye
         s._find_source_iris(); e = s.source_eye; kh = (s.eye[0] / e[0]) if e is not None and e[0] > .008 else sk; kh = float(np.clip(kh, sk * .82, sk * 1.22)) * a['head']; s.kh = kh
@@ -147,6 +157,11 @@ class Assembly:
             o[k] = float(np.clip(d * s.sk * g + .003 - T[k][0], 0, .035 if x == 'foot' else .015))
         if max(o.values()) > .001: s.log(f'Legs moved outwards {o["knee"] * 1000:.0f} mm at the knee, {o["leg"] * 1000:.0f} mm at the shoe')
         return o
+
+    def _source_ground(s):
+        """the model's floor is the lowest point of its feet or shoes; sleeves and ornaments may hang lower"""
+        feet = [i for i, (x, _) in enumerate(s.ar) if x in ('foot', 'toe')]; worn = [(b['P'][u][:, 1], b['B'][u][:, feet].sum(1) > .5) for b, j in zip(s.S.parts, s.kind) if j not in ('skip', 'face') and len(b['F']) for u in [np.unique(b['F'])]]
+        y = np.concatenate([h[f] for h, f in worn]); return float(y.min()) if len(y) > 20 else float(min(h.min() for h, _ in worn))
 
     def _example_ground(s):
         b = s.R.b; u = np.unique(np.concatenate([g['F'] for g in b['image']])); q = b['D'][u][:, [s.R.v[x] for x in s.R.v if x[0] in ('foot', 'toe')]].sum(1) > .5; return np.clip(b['P'][u][q][:, 1].min(), -.075, .02)
@@ -213,6 +228,8 @@ class Assembly:
     def _transfer(s):
         """move every vertex and compute its weights"""
         R, S = s.R, s.S; nm = R.nm; E = np.eye(nm); s.Q, s.D = [], []; b = R.b; u = np.unique(np.concatenate([g['F'] for g in b['image']])); Dl = b['D'][u][:, s.others].astype(float) if s.others else np.zeros((len(u), 0)); ok = Dl.sum(1) > .5; Xl = b['P'][u][ok]; Dl = Dl[ok]; Dl /= np.maximum(Dl.sum(1, keepdims=True), 1e-9); ek = {q for r, *_ in s.target_tails for q in r}; tl = A([q not in ek for q in s.others], bool); upper = Xl[:, 1] > R.T['shoulder'][1] - .30 * s.k; hair_bones = (Dl[:, tl].sum(1) > .5 if len(tl) else np.zeros(len(Xl), bool))
+        s.chains = cape_chains(R, s.others, s.k) if s.strands else []
+        if s.strands: s.log(f'Long sleeves and hair move with {len(s.chains)} cape bone chains' if s.chains else 'This character has no cape bones; long sleeves and hair follow the torso.')
         for b, jn in zip(S.parts, s.kind):
             P, B = b['P'], b['B'].astype(float); n = len(P)
             if jn in ('skip', 'face'): s.Q.append(None); s.D.append(None); continue
@@ -223,6 +240,10 @@ class Assembly:
                 else: remaining += w
             if jn in ('hair',): H = H + remaining; remaining = remaining * 0
             Q += H[:, None] * s.head(P) + remaining[:, None] * s.torso(P)
+            # long sleeves keep their own length and shape from the point where they leave the arm
+            for r in {x[1] for x in s.strands.values() if x[0] == 'cloth'}:
+                h = sum(B[:, i] * x[2] for i, x in s.strands.items() if x[1] == r); z = h > 0   # shape only; the bones are chosen below
+                if z.any(): p = S.pos[r]; m = s.M.get(s.ar[r]); g = m[0] @ p + m[1] if m else s.torso(p[None])[0]; Q[z] = Q[z] * (1 - h[z, None]) + (g + (P[z] - p) * s.sk) * h[z, None]
             # the centre seam of shorts stays centred even when the legs move outwards
             w = sum((Bk.get(('thigh', sd), 0) for sd in 'LR'), np.zeros(n)); x = P[:, 0] * s.sk; h = 1 - sm(.004, .032, np.abs(x)); f = np.clip(w * 3, 0, 1) * h; Q[:, 0] = Q[:, 0] * (1 - f) + x * f
             for r, tj in {tuple(v[0]): v[1] for v in s.tail_match.values()}.items():
@@ -233,6 +254,7 @@ class Assembly:
                     w = sum((Bk.get((a, sd), 0) for a in group if a != 'toe' or ('toe', sd) not in R.v), np.zeros(n)); z = w > 0
                     if z.any(): D[z] += R.limb_weights(Q[z], sd, leg) * w[z, None]
                 if ('toe', sd) in R.v and ('toe', sd) in Bk: D[:, R.v['toe', sd]] += Bk['toe', sd]
+                if any(x[0] == 'cloth' and s.ar[x[1]][1] == sd and s.ar[x[1]][0] in ARM for x in s.strands.values()): s._elbow_split(D, Bk, sd)
                 for jr in FINGERS:
                     for i in range(3): D[:, R.fingers[sd][jr][i]] += Bk.get((f'{jr}{i}', sd), 0)
                 w = Bk.get(('clavicle', sd)); 
@@ -240,9 +262,16 @@ class Assembly:
             w = Bk.get(('neck', ''), 0) * (jn != 'hair') + np.zeros(n); D += w[:, None] * E[R.v['neck', '']]; D += H[:, None] * E[R.v['head', '']]; w = sum((Bk[x] for x in Bk if x[0] in ('pelvis', 'spine', 'tail')), np.zeros(n)) * (jn != 'hair'); z = w > 0
             if z.any(): D[z] += R.torso_weights(Q[z]) * w[z, None]
             D[D.sum(1) < 1e-6, R.v['head', ''] if jn == 'hair' else R.v['pelvis', '']] = 1; D /= D.sum(1, keepdims=True)
+            # long sleeves and hair hang from the back and move with the cape, so a lowered arm does not swing them through the body
+            for r, kd in {(x[1], x[0]) for x in s.strands.values()}:
+                root = s.ar[r]
+                if kd == 'cloth' and root in R.v:   # the part still held by the arm follows the bone the model hangs it from, not the elbow below it
+                    h = sum(B[:, i] for i, x in s.strands.items() if x[1] == r); D = D * (1 - h[:, None]) + E[R.v[root]] * h[:, None]
+                h = s._leaving(B, Q, r); z = h > 0
+                if z.any(): D[z] = D[z] * (1 - h[z, None]) + cape_weights(R, s.chains, Q[z], {'L': 1, 'R': -1}.get(s.ar[r][1], 0), s.k, min(1., s.a[kd + '_sway'] * 2.8)) * h[z, None]
             # cloth and hair: a small share of the weight follows the character's nearby physics bones
             for x, strength, choose in (('cloth', s.a['cloth_sway'], ~upper), ('hair', s.a['hair_sway'], upper)):
-                kj = A([q == x for q in s.jn]); w = (B[:, kj] * np.minimum(s.depth[kj] / 3, 1)).sum(1)
+                kj = A([q == x and i not in s.strands for i, q in enumerate(s.jn)]); w = (B[:, kj] * np.minimum(s.depth[kj] / 3, 1)).sum(1)
                 if jn == 'hair' and x == 'hair' and w.max() < .05: y = Q[:, 1]; w = 1 - sm(s.eye[1] - .16 * s.k, s.eye[1] - .02 * s.k, y)   # hair without bones: tips only
                 z = w > .02; q = choose & hair_bones
                 if not z.any() or q.sum() < 30 or strength <= 0: continue
@@ -261,6 +290,54 @@ class Assembly:
                     Q[v] = (Q[v].min(0) + Q[v].max(0)) / 2 + (P[v] - (P[v].min(0) + P[v].max(0)) / 2) * s.sk; s.log(f'Ornament kept in shape: {size[0] * 100:.1f} x {size[1] * 100:.1f} x {size[2] * 100:.1f} cm at height {Q[v][:, 1].mean():.2f}')
                 if np.ptp(Q[v], axis=0).max() < .085 * s.k and D[v].max(0).sum() > 1.02 and not D[v][:, [q for d in R.fingers.values() for t in d.values() for q in t]].any(): D[v] = D[v].mean(0)
             s.Q.append(Q); s.D.append(D)
+        if s.strands: s._join_layers()
+
+    def _leaving(s, B, Q, r):
+        """share of each vertex that no longer follows the bone its sleeve or strand hangs from"""
+        t = [(i, x) for i, x in s.strands.items() if x[1] == r]
+        if t[0][1][0] == 'hair': return sum(B[:, i] * x[2] for i, x in t) * .88
+        a, sd = s.ar[r]
+        if a == 'clavicle' or (a, sd) not in s.M: return sum(B[:, i] * x[2] for i, x in t)
+        # a lowered arm should carry the sleeve sideways, not swing it: the arm's share falls with the distance from the shoulder
+        c = s.R.T['shoulder'] * A([1 if sd == 'L' else -1, 1, 1.]); g = s.M[a, sd][0] @ s.S.pos[r] + s.M[a, sd][1]; d = np.linalg.norm(Q - c, axis=1); held = np.clip(np.linalg.norm(g - c) * 1.1 / np.maximum(d, 1e-6), 0, 1) * (1 - sm(0, 1.0 * s.k, g[1] - Q[:, 1]))
+        return sum(B[:, i] for i, _ in t) * (1 - held)
+
+    def _elbow_split(s, D, Bk, sd):
+        """wide sleeves: upper arm or forearm as the model has it, because the position alone cannot tell a sleeve from the arm inside it"""
+        R = s.R; up, fo = Bk.get(('upper_arm', sd), 0) + np.zeros(len(D)), Bk.get(('forearm', sd), 0) + np.zeros(len(D)); w = up + fo; z = w > .05; bt = R.v['helper', sd]; bs = [R.v['upper_arm', sd]] + [k for k in bt if abs(R.c[k][0]) < R.T['elbow'][0]]; bb = [R.v['forearm', sd]] + [k for k in bt if k not in bs]
+        f = np.where(z, fo / np.maximum(w, 1e-6), 0); u0, f0 = D[:, bs].sum(1), D[:, bb].sum(1); t = u0 + f0
+        for v, old, new in ((bs, u0, t * (1 - f)), (bb, f0, t * f)):
+            q = z & (old > .02); D[np.ix_(q, v)] *= (new[q] / old[q])[:, None]; q = z & (old <= .02); D[np.ix_(q, v)] = 0; D[q, v[0]] = new[q]
+
+    def _join_layers(s):
+        """cloth layers a few millimetres apart get the same weights, or the inner one shows through when the arm moves"""
+        cols = [i for i, (a, _) in enumerate(s.ar) if a == 'upper_arm' and i not in s.strands or i in s.strands and s.strands[i][0] == 'cloth' and s.ar[s.strands[i][1]][0] in ARM]; rows = [(n, np.where(b['B'][:, cols].sum(1) > .6)[0]) for n, b in enumerate(s.S.parts) if s.Q[n] is not None and s.kind[n] == 'body']; rows = [(n, z) for n, z in rows if len(z)]
+        if not rows: return
+        X = np.concatenate([s.Q[n][z] for n, z in rows]); W = np.concatenate([s.D[n][z] for n, z in rows]).astype(float); _, first = np.unique(np.round(X / .0005).astype(int), axis=0, return_index=True); T, V = X[first], W[first]
+        d, i = cKDTree(T).query(X, 48); g = np.exp(-(d / (.010 * s.k)) ** 2); g /= g.sum(1, keepdims=True); N = np.zeros_like(W)
+        for k in range(i.shape[1]): N += V[i[:, k]] * g[:, k:k + 1]
+        c = 0
+        for n, z in rows: s.D[n][z] = N[c:c + len(z)]; c += len(z)
+        s._tuck_sleeves(rows, X)
+
+    def _tuck_sleeves(s, rows, X):
+        """a sleeve worn under another one stays 6 mm below it on the upper arm, so the two never touch"""
+        k = s.k; NX, IV, C, IC, first = [], [], [], [], 0
+        for n, z in rows:
+            F = s.S.parts[n]['F']; q = normal(s.Q[n], F); m = np.zeros(len(q), bool); m[z] = True; cp = islands(s.Q[n], F); v = np.full(len(q), -1); v[F.ravel()] = np.repeat(cp, 3) + first; NX.append(q[z]); IV.append(v[z]); f = m[F].all(1)
+            if f.any(): x, _, t = sample_points(s.Q[n], F[f], 60000); C.append(x); IC.append(cp[f][t] + first)
+            first += cp.max() + 1
+        if not C: return
+        NX, IV, C, IC = map(np.concatenate, (NX, IV, C, IC)); side = np.where(X[:, 0] > 0, 1, -1)[:, None] * A([1, 0, 0]) + A([0, 1, 1]); p, e = s.R.T['shoulder'] * side, s.R.T['elbow'] * side; v = unit(e - p); along = ((X - p) * v).sum(1); axis = p + along[:, None] * v
+        reach = np.linalg.norm(e - p, axis=1); use = (((X - axis) * NX).sum(1) > 0) & (along < reach * 1.05) & (IV >= 0); u = np.where(use)[0]
+        if not len(u): return
+        d, i = cKDTree(C).query(X[u], 64, distance_upper_bound=.014 * k); ok = np.isfinite(d); i = np.where(ok, i, 0); o = C[i] - X[u][:, None]; h = (o * NX[u][:, None]).sum(-1); near = ok & (np.linalg.norm(o - h[..., None] * NX[u][:, None], axis=-1) < .005 * k) & (IC[i] != IV[u][:, None])
+        # which island is worn underneath is decided once for each pair, by the majority of places
+        T = np.zeros((first, first)); a = np.repeat(IV[u][:, None], i.shape[1], 1); np.add.at(T, (a[near], IC[i][near]), np.sign(h[near])); under = T - T.T > 20
+        w = near & under[a, IC[i]]; gap = np.where(w, h, 9.).min(1); push = np.zeros(len(X)); push[u] = np.where(w.any(1), np.clip(.006 * k - gap, 0, .014 * k), 0)
+        if not push.any(): return
+        j = cKDTree(X).query(X, 16)[1]; same = (IV[j] == IV[:, None]) & ((NX[j] * NX[:, None]).sum(-1) > .3); push = np.maximum(push, (push[j] * same).max(1) * .8) * use * sm(.12, .40, along / reach); c = 0
+        for n, z in rows: s.Q[n][z] -= NX[c:c + len(z)] * push[c:c + len(z), None]; c += len(z)
 
     # ---------- assembly
     def add_piece(s, slot, tag, tex, P, F, UV, D, N, material_class, alpha=1.0, **k):
@@ -290,6 +367,7 @@ class Assembly:
         b = R.b
         if s.neck is not None: s.add_piece('body', 'neck', 'Neck', b['P'], s.neck, np.full((len(b['P']), 2), .5), b['D'], b['N'], 'skin', .5, AO=1)
         if s.iris: s._add_iris()
+        s._add_ears()
         hr = [o for o in s.O if o['material_class'] == 'hair']
         if hr:   # skull cover behind the hair so there are no see-through gaps
             HP, HF, z = [], [], 0
@@ -298,6 +376,33 @@ class Assembly:
             try: P, F, N = skullcap.skull_cover(HP, HF[near], c, m[1] - .055 * s.k, lambda y: np.interp(y, [m[1] - .01 * s.k, m[1] + .09 * s.k], [m[2] - .066 * s.k, m[2] - .030 * s.k]), (.078 * s.k, m[2] - .125 * s.k, m[2] - .09 * s.k, m[1] - .01 * s.k, m[1] + .08 * s.k), s.neck_samples if s.neck is not None else None); s.add_piece('hair', 'skull cover', 'Cap', P, F, np.full((len(P), 2), .5), np.tile(E[R.v['head', '']], (len(P), 1)), N, 'hair', 0, AO=1)
             except Exception as e: s.log(f'Skull cover skipped: {e}')
 
+    def _add_ears(s):
+        """human ears belong to the model's face mesh, which is not used because the game has its own face; they are taken from there and fixed to the head"""
+        n = 0; k = s.k; ey = s.eye
+        for b, j in zip(s.S.parts, s.kind):
+            if j != 'face' or b['image'] is None or len(b['F']) < 400: continue
+            P = s.head(b['P']); used = np.zeros(len(P), bool); used[np.unique(b['F'])] = True
+            for sg in (1, -1):
+                x = P[:, 0] * sg; near = used & (P[:, 1] > ey[1] - .07 * k) & (P[:, 1] < ey[1] + .07 * k) & (P[:, 2] < ey[2] - .03 * k) & (P[:, 2] > ey[2] - .14 * k)
+                if near.sum() < 40: continue
+                tip = P[near][x[near].argmax()]; cheek = used & (np.abs(P[:, 1] - tip[1]) < .02 * k) & (P[:, 2] > tip[2] + .030 * k) & (P[:, 2] < tip[2] + .050 * k)
+                if not cheek.any(): continue
+                side = np.quantile(x[cheek], .95)
+                if tip[0] * sg - side < .008 * k: continue   # nothing stands out from the head
+                core = P[near & (x > side + .005 * k) & (np.linalg.norm(P - tip, axis=1) < .062 * k)][:, 1:]
+                if len(core) < 12: continue
+                mid, r = (core.max(0) + core.min(0)) / 2, np.ptp(core, axis=0) / 2 + .002 * k; m = used & (x > side - .022 * k) & ((((P[:, 1:] - mid) / r) ** 2).sum(1) < 1.12); f = b['F'][m[b['F']].all(1)]   # by outline, so the hollow of the ear comes along
+                if len(f) < 30: continue
+                cp = islands(P, f); f = f[cp == np.bincount(cp).argmax()]; own = x > side + .002 * k
+                Q = P.copy(); root = ~own & ((((P[:, 1:] - mid) / r) ** 2).sum(1) > .72); Q[root, 0] -= sg * .004 * k; s.add_piece('body', f'ear {"L" if sg > 0 else "R"}', f'O{b["image"]}', Q, f, b['UV'], np.tile(np.eye(s.R.nm)[s.R.v['head', '']], (len(P), 1)), normal(P, b['F']), 'cloth'); n += 1
+        if n: s.log(f"Ears: {n} taken from the model's face and fixed to the head")
+
     def _add_iris(s):
-        ir = s.iris; b = ir['b']; fs = np.concatenate([f for _, f in ir['parts']]); U = b['UV'][fs].reshape(-1, 2); lo, hi = U.min(0), U.max(0); ir['box'] = (lo, hi); UV = (b['UV'] - lo) / np.maximum(hi - lo, 1e-6) * .92 + .04; n = 0
+        ir = s.iris; b = ir['b']; UV = b['UV'].astype(float).copy(); n = 0; fs = np.concatenate([f for _, f in ir['parts']]); left = b['P'][fs][:, :, 0].mean(1) > 0
+        box = lambda f: (b['UV'][f].reshape(-1, 2).min(0), b['UV'][f].reshape(-1, 2).max(0))
+        # characters with two eye colors keep each iris in its own place of the texture; the two then get their own halves of the new one
+        l, r = (box(fs[left]), box(fs[~left])) if left.any() and not left.all() else (box(fs),) * 2; apart = np.any((l[0] > r[1]) | (r[0] > l[1]))
+        ir['eyes'] = [(1, fs[left], l, A([.02, .02]), .46), (-1, fs[~left], r, A([.52, .02]), .46)] if apart else [(1, fs, box(fs), A([.04, .04]), .92)]
+        for _, f, (lo, hi), at, size in ir['eyes']: u = np.unique(f); UV[u] = (b['UV'][u] - lo) / np.maximum(hi - lo, 1e-6) * size + at
+        ir['UV'] = UV
         for g, f in ir['parts']: s.add_piece('iris:' + g['name'], 'iris', 'Eyes', b['P'], f, UV, b['D'], b['N'], 'eye', 0, AO=1, example_tex=g['tex'].get('Diffuse')); n += len(f)

@@ -27,6 +27,8 @@ def active_lines(add_row, var, sections, depth=0):
     st = []; o = []
     for l in add_row:
         k = l.lower()
+        if not st and k.startswith(('else if ', 'elif ', 'elseif ')): k = 'if ' + k.split('if ', 1)[1]   # some mods forget the opening if
+        if not st and k == 'else': continue
         if k.startswith('if '): v = _evaluate(k[3:], var); st.append([v, v]); continue
         if k.startswith(('else if ', 'elif ', 'elseif ')): v = not st[-1][1] and _evaluate(k.split('if ', 1)[1], var); st[-1] = [v, st[-1][1] or v]; continue
         if k == 'else': st[-1] = [not st[-1][1], True]; continue
