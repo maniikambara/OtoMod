@@ -1,0 +1,337 @@
+"""Textures: BC7 encoder, upscaling, skin color, LightMap, iris and face."""
+import functools, io, os, struct
+import cv2
+from PIL import Image
+from scipy.ndimage import distance_transform_edt
+from .base import *
+
+G = lambda a, s: cv2.GaussianBlur(np.ascontiguousarray(a).astype('f4'), (0, 0), s)
+SM = lambda a, b, x: sm(a, b, x).astype('f4')
+luminance = lambda a: a[..., :3].mean(-1)
+Z = 2048
+
+
+@functools.lru_cache(12)
+def read_image(path): return np.array(Image.open(path).convert('RGBA'))
+
+
+def sample(a, uv):
+    uv = uv % 1; return a[np.minimum((uv[:, 1] * a.shape[0]).astype(int), a.shape[0] - 1), np.minimum((uv[:, 0] * a.shape[1]).astype(int), a.shape[1] - 1)]
+
+
+def point_colors(img, uv): return sample(read_image(img) if isinstance(img, str) else np.asarray(img), uv)[:, :3].astype(int)
+
+
+def looks_like_skin(c):
+    c = c.astype(int); r, g, b = c[..., 0], c[..., 1], c[..., 2]; return (r > 140) & (r - g > 8) & (g - b > -4) & (r - b > 18) & (r - b < 105) & (g > .62 * r)
+
+
+# ---------- DDS files
+def _bc7(a):
+    import torch
+    dev = 'cuda' if torch.cuda.is_available() else 'cpu'; WT = torch.tensor([0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64], device=dev).float() / 64
+    H, W = a.shape[:2]; a = np.pad(a, ((0, -H % 4), (0, -W % 4), (0, 0)), 'edge'); h, w = a.shape[0] // 4, a.shape[1] // 4; out = []; X = torch.tensor(a.reshape(h, 4, w, 4, 4).transpose(0, 2, 1, 3, 4).reshape(-1, 16, 4).copy())
+    for x in X.split(32768):
+        x = x.to(dev).float(); mu = x.mean(1, keepdim=True); c = x - mu; v = torch.ones_like(mu); C = c.transpose(1, 2) @ c
+        for _ in range(8): v = v @ C; v = v / v.norm(dim=2, keepdim=True).clamp_min(1e-6)
+        t = (c * v).sum(2); e = torch.stack([mu[:, 0] + v[:, 0] * t.amin(1, keepdim=True), mu[:, 0] + v[:, 0] * t.amax(1, keepdim=True)], 1); best = None
+        for _ in range(3):
+            p = (e[:, :, 3:] >= 128).float(); q = ((e - p) / 2).round().clamp(0, 127); r = q * 2 + p; palette = (r[:, :1] * (1 - WT)[None, :, None] + r[:, 1:] * WT[None, :, None]).round(); d = ((x[:, :, None] - palette[:, None]) ** 2).sum(3); er, i = d.min(2); er = er.sum(1)
+            if best is None: best = [er, q, p, i]
+            else: m = er < best[0]; best = [torch.where(m.view(-1, *[1] * (n.dim() - 1)), n, o) for n, o in zip((er, q, p, i), best)]
+            k = WT[i]; a11 = ((1 - k) ** 2).sum(1); a12 = ((1 - k) * k).sum(1); a22 = (k * k).sum(1); det = a11 * a22 - a12 ** 2; b1 = ((1 - k)[..., None] * x).sum(1); b2 = (k[..., None] * x).sum(1); g = det.abs() > 1e-3; dd = torch.where(g, det, torch.ones_like(det))[:, None]
+            n = torch.stack([(a22[:, None] * b1 - a12[:, None] * b2) / dd, (a11[:, None] * b2 - a12[:, None] * b1) / dd], 1).clamp(0, 255); e = torch.where(g[:, None, None], n, e)
+        _, q, p, i = best; q, p, i = q.long(), p.long()[:, :, 0], i.long(); s = i[:, 0] >= 8; q = torch.where(s[:, None, None], q.flip(1), q); p = torch.where(s[:, None], p.flip(1), p); i = torch.where(s[:, None], 15 - i, i)
+        lo = torch.full((len(x),), 64, dtype=torch.int64, device=dev); pos = 7
+        for ch in range(4):
+            for en in range(2): lo |= q[:, en, ch] << pos; pos += 7
+        lo |= p[:, 0] << 63; hi = p[:, 1].clone(); pos = 1
+        for k in range(16): hi |= i[:, k] << pos; pos += 3 if k == 0 else 4
+        out.append(torch.stack([lo, hi], 1).cpu().numpy().astype('<i8').tobytes())
+    return b''.join(out)
+
+
+def _dds_header(h, w, mip, srgb):
+    return b'DDS ' + struct.pack('<7I', 124, 0xA1007, h, w, ((w + 3) // 4) * ((h + 3) // 4) * 16, 1, mip) + bytes(44) + struct.pack('<2I4s5I', 32, 4, b'DX10', 0, 0, 0, 0, 0) + struct.pack('<5I', 0x401008, 0, 0, 0, 0) + struct.pack('<5I', 99 if srgb else 98, 3, 0, 1, 0)
+
+
+def save_dds(path, rgb, alpha, srgb=True):
+    """save BC7 with a full mip chain; every file is read back and compared. Shortest side at least 1088, longest 2048."""
+    a = np.dstack([rgb, np.broadcast_to(np.asarray(alpha, 'f4'), rgb.shape[:2])]); f = lambda n: 2048 if n > 1088 else 1088; H, W = f(a.shape[0]), f(a.shape[1])
+    if (H, W) != a.shape[:2]: a = np.dstack([cv2.resize(a[..., :3].astype('f4'), (W, H), interpolation=cv2.INTER_AREA if H < a.shape[0] else cv2.INTER_CUBIC), cv2.resize(a[..., 3].astype('f4'), (W, H), interpolation=cv2.INTER_NEAREST if not srgb else cv2.INTER_LINEAR)])
+    m = np.clip(a, 0, 255).astype('f4'); lv = []
+    while True:
+        lv.append(m.round().astype('u1'))
+        if max(m.shape[:2]) == 1: break
+        h, w = max(1, m.shape[0] // 2), max(1, m.shape[1] // 2); m = cv2.resize(m, (w, h), interpolation=cv2.INTER_AREA).reshape(h, w, 4)
+    open(path, 'wb').write(_dds_header(H, W, len(lv), srgb) + b''.join(_bc7(l) for l in lv)); b = np.array(Image.open(path).convert('RGBA')).astype(int); e = np.abs(b - lv[0]).mean((0, 1)).max()
+    if e > 6: raise ModError(f'File {os.path.basename(path)} was damaged while encoding (error {e:.1f}).')
+    return lv[0]
+
+
+def flat_color(c, z=1088): return np.broadcast_to(A(c, 'f4'), (z, z, 3)).copy()
+
+
+# ---------- upscaling
+def enlarge(a, log=print):
+    """images under 1600 pixels are upscaled 4x with RealESRGAN when its weights exist, then resized to 2048"""
+    if max(a.shape[:2]) >= 1600: return cv2.resize(a, (Z, Z), interpolation=cv2.INTER_AREA) if a.shape[:2] != (Z, Z) else a
+    try:
+        from . import upscaler; b = upscaler.upscale(a); log('Small texture upscaled with RealESRGAN')
+    except Exception as e: log(f'RealESRGAN not used ({type(e).__name__}); using plain resizing'); b = a
+    return cv2.resize(b, (Z, Z), interpolation=cv2.INTER_AREA if max(b.shape[:2]) > Z else cv2.INTER_CUBIC)
+
+
+# ---------- rasterising into UV space
+def raster(UV, F, size, attr, mode='over', buf=None, msk=None):
+    """draw vertex attributes into UV space; mode 'max' keeps the largest value where texels are shared"""
+    n = attr.shape[1]; buf = np.zeros((size, size, n), 'f4') if buf is None else buf; msk = np.zeros((size, size), bool) if msk is None else msk; u = UV[F]; u = u - np.floor(u.mean(1, keepdims=True)); T = (u * size - .5).astype('f4'); V = attr[F].astype('f4')
+    for t, v in zip(T, V):
+        x0, y0 = np.floor(t.min(0)).astype(int); x1, y1 = np.ceil(t.max(0)).astype(int)
+        if x1 - x0 > size * .6 or y1 - y0 > size * .6: continue
+        x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, size - 1), min(y1, size - 1)
+        if x1 < x0 or y1 < y0: continue
+        d = (t[1, 1] - t[2, 1]) * (t[0, 0] - t[2, 0]) + (t[2, 0] - t[1, 0]) * (t[0, 1] - t[2, 1])
+        if abs(d) < 1e-9: continue
+        X = np.arange(x0, x1 + 1, dtype='f4')[None]; Y = np.arange(y0, y1 + 1, dtype='f4')[:, None]
+        a = ((t[1, 1] - t[2, 1]) * (X - t[2, 0]) + (t[2, 0] - t[1, 0]) * (Y - t[2, 1])) / d; b = ((t[2, 1] - t[0, 1]) * (X - t[2, 0]) + (t[0, 0] - t[2, 0]) * (Y - t[2, 1])) / d; c = 1 - a - b; m = (a > -.02) & (b > -.02) & (c > -.02)
+        if not m.any(): continue
+        s = buf[y0:y1 + 1, x0:x1 + 1]; k = msk[y0:y1 + 1, x0:x1 + 1]; q = a[m][:, None] * v[0] + b[m][:, None] * v[1] + c[m][:, None] * v[2]
+        s[m] = np.where(k[m][:, None], np.maximum(s[m], q), q) if mode == 'max' else q; k[m] = True
+    return buf, msk
+
+
+def fill_outside(img, m):
+    i = distance_transform_edt(~m, return_distances=False, return_indices=True); return img[i[0], i[1]]
+
+
+# ---------- material values from the example mod
+def material_table(R, assembly, log=print):
+    """LightMap values, vertex color and Diffuse alpha per material, read from the character's own example mod"""
+    b = R.b; o = {}; fallback = dict(hair=[0, 128, 0, 0], skin=[0, 128, 0, 255], cloth=[0, 128, 0, 0], metal=[255, 128, 76, 127])
+    vk = R.v['head', '']
+    for nm, g in (('hair', assembly.hair_slot), ('body', assembly.body_slot)):
+        F = g['F']; t = g['tex']; uv = b['UV'][F].mean(1); d = sample(read_image(t['Diffuse']), uv).astype(int) if 'Diffuse' in t else None; l = sample(read_image(t['LightMap']), uv).astype(int) if 'LightMap' in t else None; C = b['C'][F].reshape(len(F), 3, 4).mean(1); P = b['P'][F]; ar = np.linalg.norm(np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0]), axis=1); D = b['D'][F].mean(1)
+        def mode_value(m):
+            if l is None or m.sum() < 12: return None
+            k = (l[m] // 16); u, i = np.unique(k, axis=0, return_inverse=True); w = np.bincount(i.ravel(), ar[m]); return np.median(l[m][i.ravel() == w.argmax()], 0).round().tolist()
+        kl = looks_like_skin(d) & (d[:, 0] > 185) if d is not None else np.zeros(len(F), bool); lg = l[:, 0] >= 225 if l is not None else np.zeros(len(F), bool); alpha = float(np.median(d[:, 3])) if d is not None else 0.
+        if nm == 'hair': material_class = {'hair': (D[:, vk] > .5) & ~lg}
+        else: material_class = {'skin': kl & ~lg & (P[:, :, 1].mean(1) < R.T['neck'][1]), 'metal': lg, 'cloth': ~kl & ~lg}
+        for k, m in material_class.items():
+            v = mode_value(m) or fallback[k]; w = np.median(C[m], 0).round().tolist() if m.sum() > 12 else [255, 128, 128, 102]; o[k] = dict(lm=v, c=w, alpha=alpha)
+    o['skin']['lm'][1] = 128; o['hair']['lm'][2] = min(o['hair']['lm'][2], 40)
+    if o['cloth']['lm'][1] < 90: o['cloth']['lm'][1] = 128
+    log('Example materials (LightMap): ' + ', '.join(f'{k} {[int(x) for x in v["lm"]]}' for k, v in o.items())); return o
+
+
+def _face_skin(a):
+    h, w = a.shape[:2]; q = a[int(.30 * h):int(.50 * h), int(.30 * w):int(.70 * w), :3].reshape(-1, 3); m = looks_like_skin(q) & (q[:, 0] > 200)
+    return np.median(q[m], 0).astype(float) if m.sum() > 200 else None
+
+
+def example_skin_color(C, base_face=None):
+    """the character's face skin color in the example face texture"""
+    f = base_face if base_face and os.path.isfile(base_face) else C.face['files'][0] if C.face else None; c = _face_skin(read_image(f)) if f else None
+    return A([250., 226, 210]) if c is None else c
+
+
+def source_skin_color(S, kind):
+    """the model's skin color: the most common skin tone on arms and legs"""
+    limb_bones = A([a.replace('helper_', '') in ('hand', 'upper_arm', 'forearm', 'thigh', 'calf') or a[:-1] in ('thumb', 'index', 'middle', 'ring', 'pinky') for a, _ in S.meaning]); c, limbs = [], []
+    for b, j in zip(S.parts, kind):
+        if j != 'body' or b['image'] is None or not len(b['F']): continue
+        q = sample(np.asarray(S.image[b['image']]), b['UV'][b['F']].mean(1)).astype(int); c.append(q[looks_like_skin(q) & (q[:, 0] > 170)]); q = q[b['B'][b['F']][:, :, limb_bones].sum(2).mean(1) > .5]; limbs.append(q)
+    c = np.concatenate(c) if c else np.zeros((0, 3), int)
+    c = _most_common(c) if len(c) >= 40 else np.zeros((0, 3))
+    # reddish skin half fails the standard test: use the warm color if it covers clearly more of the arms and legs
+    q = np.concatenate(limbs) if limbs else np.zeros((0, 3), int); warm = (q[:, 0] > 130) & (q[:, 0] - q[:, 1] > 25) & (q[:, 1] > .48 * q[:, 0]) & (q[:, 1] - q[:, 2] > -8) & (q[:, 0] - q[:, 2] < 125)
+    if len(q) > 400 and warm.mean() > .35:
+        w = _most_common(q[warm]); near = lambda x: (np.abs(q - x).max(1) < 16).mean()
+        if len(c) != 3 or near(w) > 2 * near(c): return w
+    return c if len(c) == 3 else None
+
+
+def _most_common(c):
+    u, i = np.unique(c // 10, axis=0, return_inverse=True); return np.median(c[i.ravel() == np.bincount(i.ravel()).argmax()], 0).astype(float)
+
+
+def _reddish(ks): return ks[1] < .72 * ks[0] and ks[1] - ks[2] < 12
+
+
+def skin_mask(a, ks, tol=1.):
+    """skin texels: close to the model's skin in hue, may be darker or redder"""
+    lab = cv2.cvtColor((a / 255).astype('f4'), cv2.COLOR_RGB2LAB); q = cv2.cvtColor((A(ks, 'f4') / 255).reshape(1, 1, 3).astype('f4'), cv2.COLOR_RGB2LAB)[0, 0]; dl = lab[..., 0] - q[0]; dc = np.hypot(lab[..., 1] - q[1], lab[..., 2] - q[2]); d = dc[(dc < 24) & (np.abs(dl) < 26)]; ds = float(np.clip(np.quantile(d, .8) * 1.15, 11, 17)) if len(d) and _reddish(ks) else 11; m = (dc < ds * tol) & (dl > -26 * tol) & (dl < 12 * tol)
+    m = cv2.morphologyEx(m.astype('u1'), cv2.MORPH_OPEN, np.ones((3, 3), 'u1')); m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((7, 7), 'u1')); n, l, st, _ = cv2.connectedComponentsWithStats(m); large = np.zeros(n, bool); large[1:] = st[1:, 4] > 500; m = large[l]
+    # the brownish edge between skin and cloth is skin shadow, so it counts as skin
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]; edge = (r > g + 12) & (g > b + 2) & (lab[..., 0] > 30) & (dc < 40) & (r - b < 135)
+    for _ in range(3): m = m | (cv2.dilate(m.astype('u1'), np.ones((5, 5), 'u1')) > 0) & edge
+    return m
+
+
+def compress_highlights(c, a, k):
+    """compress luminance above a to keep bloom low"""
+    L = luminance(c)[..., None]; q = np.where(L > a, a + (L - a) * k, L); return c * q / np.maximum(L, 1)
+
+
+def folds(c, sg, k, lo):
+    l = G(luminance(c), 1.2); b = G(l, sg); return np.clip(1 + k * (l - b) / np.maximum(b, 20), lo, 1)
+
+
+def creases(nm):
+    """crease lines from the model's normal map: -1 crease, +1 fold ridge"""
+    n = nm.astype('f4'); x, y = (n[..., 0] - 128) / 127, (n[..., 1] - 128) / 127; f = lambda s: (cv2.Sobel(G(x, s), cv2.CV_32F, 1, 0) / 8 * s, cv2.Sobel(G(y, s), cv2.CV_32F, 0, 1) / 8 * s); a, b = f(1.2); sg = np.sign((a * b).mean()) or 1; o = 0
+    for s, k, w in ((1.2, 9, .10), (5., 7, .13)): a, b = f(s); o = o + np.tanh((a + sg * b) * k) * w
+    return -o   # positive Sobel = concave in a GL-style normal map
+
+
+def bake(O, choose, score, size=1024, blur=2.0):
+    buf = msk = None
+    for o in O:
+        if choose(o): buf, msk = raster(o['UV'], o['F'], size, np.asarray(score(o), 'f4').reshape(-1, 1), 'max', buf, msk)
+    if buf is None: return None, None
+    a = fill_outside(buf[..., 0], msk); return cv2.resize(G(a, blur) if blur else a, (Z, Z), interpolation=cv2.INTER_LINEAR), cv2.resize(msk.astype('u1'), (Z, Z), interpolation=cv2.INTER_NEAREST) > 0
+
+
+def dark_skin(a, ks, O, tex, R, k, tol, kl):
+    """skin on neck, upper chest and hands painted darker: recognised by its place on the body and its hue"""
+    vg = [R.v['neck', ''], *(R.v['hand', x] for x in 'LR'), *(q for d in R.fingers.values() for t in d.values() for q in t)]; buf = msk = None
+    for o in O:
+        if o['tex'] != tex or not len(o['F']): continue
+        c = o['P'][o['F']].mean(1); w = o['D'][o['F']][:, :, vg].sum(2).mean(1) > .5; dd = (c[:, 1] > R.T['shoulder'][1] - .10 * k) & (c[:, 1] < R.T['head'][1]) & (np.abs(c[:, 0]) < .075 * k) & (c[:, 2] > 0)
+        if (w | dd).any(): buf, msk = raster(o['UV'], o['F'][w | dd], 1024, np.ones((len(o['P']), 1)), 'over', buf, msk)
+    if msk is None: return np.zeros(a.shape[:2], bool)
+    lab = cv2.cvtColor((np.clip(a, 0, 255) / 255).astype('f4'), cv2.COLOR_RGB2LAB); q = cv2.cvtColor((A(ks, 'f4') / 255).reshape(1, 1, 3).astype('f4'), cv2.COLOR_RGB2LAB)[0, 0]; C = np.hypot(lab[..., 1], lab[..., 2]); d = np.abs((np.arctan2(lab[..., 2], lab[..., 1]) - np.arctan2(q[2], q[1]) + np.pi) % (2 * np.pi) - np.pi)
+    lt = cv2.resize(msk.astype('u1'), a.shape[1::-1], interpolation=cv2.INTER_NEAREST) > 0
+    if kl[lt].mean() > .15: return np.zeros(a.shape[:2], bool)   # the skin was already recognised the usual way
+    Cq = np.hypot(q[1], q[2]); m = lt & (d < np.radians(30 * tol)) & (C > .35 * Cq) & (C < 1.5 * Cq) & (lab[..., 0] > 30) & (lab[..., 0] < 94)
+    m = cv2.morphologyEx(m.astype('u1'), cv2.MORPH_OPEN, np.ones((5, 5), 'u1')); m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((13, 13), 'u1')) * lt.astype('u1'); n, l, st, _ = cv2.connectedComponentsWithStats(m); b = np.zeros(n, bool); b[1:] = st[1:, 4] > 1500; return b[l]
+
+
+def _cloth_only(S, i):
+    """texels used only by geometry on cloth bones; with a reddish skin color, pink ribbons would otherwise pass as skin"""
+    free = lambda k: k >= 0 and S.meaning[k][0] in ('cloth', 'others')
+    def is_cloth(k):
+        """named cloth, or part of a chain of loose bones that hangs from the body"""
+        chain = [k] if free(k) else []
+        while chain and free(S.parent_of[chain[-1]]): chain.append(S.parent_of[chain[-1]])
+        if not chain or S.parent_of[chain[-1]] < 0: return False
+        return len(chain) > 1 or any(q >= 0 and S.parent_of[q] == k and free(q) for q in range(len(S.name))) or any(S.meaning[q][0] == 'cloth' for q in chain)
+    kj = A([is_cloth(k) for k in range(len(S.meaning))]); buf = msk = None
+    for value in (1., 0.):
+        for b in S.parts:
+            if b['image'] != i or not len(b['F']): continue
+            w = b['B'][b['F']][:, :, kj].sum(2).mean(1) > .6; F = b['F'][w == bool(value)]
+            if len(F): buf, msk = raster(b['UV'], F, 1024, np.full((len(b['P']), 1), value), 'over', buf, msk)
+    return np.zeros((Z, Z), bool) if msk is None else cv2.resize(((buf[..., 0] > .5) & msk).astype('u1'), (Z, Z), interpolation=cv2.INTER_NEAREST) > 0
+
+
+def part_textures(S, O, tex, materials, tint, settings, log):
+    """one model image -> Genshin-style Diffuse and LightMap"""
+    i = int(tex[1:]); rb = tex[0] == 'H'; a = enlarge(np.asarray(S.image[i]), log).astype('f4'); nm = next((b['normal_map'] for b in S.parts if b['image'] == i and b['normal_map'] is not None), None); ao, M = bake(O, lambda o: o['tex'] == tex, lambda o: o['ao'] * (.6 + .4 * np.clip(o['n'][:, 1] * .5 + .75, 0, 1)))
+    ck = cv2.resize(creases(np.asarray(S.image[nm])), (Z, Z), interpolation=cv2.INTER_LINEAR) if nm is not None else np.zeros((Z, Z), 'f4'); L = luminance(a)[..., None]; dt = np.clip((L - G(L[..., 0], 14)[..., None]) / np.maximum(L, 24), -.3, .3); ks, kt = tint; kl = skin_mask(a, ks, settings['skin']) if ks is not None and not rb else np.zeros((Z, Z), bool); kl = kl & ~_cloth_only(S, i) if kl.any() and _reddish(ks) else kl; gl = dark_skin(a, ks, O, tex, settings['skeleton'], settings['scale'], settings['skin'], kl) if kl.any() else kl; kl = kl | gl; kw = G(kl, 1.1)[..., None]
+    c = a * (1 + dt * .35); f = ck[..., None] * settings['folds']; c = np.where(f < 0, c * (1 + f * 1.5 * (1 - A([.55, .56, .74], 'f4'))), c + (255 - c) * f * .45); k = np.clip(1 - ao, 0, 1)[..., None] * settings['shadow']; c = c * (1 - k * (1 - A([.64, .62, .78], 'f4'))); mu = luminance(c)[..., None]; c = mu + (c - mu) * settings['saturation']
+    if rb and settings['hair_shine'] > 0:   # the ring of shine typical of Genshin hair
+        hr = lambda o: o['tex'] == tex; r, _ = bake(O, hr, lambda o: np.linalg.norm(o['P'] - A(settings['head_center']), axis=1), 1024, 0); y, _ = bake(O, hr, lambda o: np.clip(o['P'][:, 1], .5, None), 1024, 0); n, _ = bake(O, hr, lambda o: np.clip(o['n'][:, 1] * .5 + .5, 0, 1), 1024, 1); rs = np.random.RandomState(5); z = np.convolve(rs.randn(Z + 40), np.hanning(21) / 4, 'same')[20:-20][None]; y = y - settings['shine_height'] + z * .0022
+        q = SM(-.013, -.003, y) * (1 - SM(.003, .013, y)) * SM(.42, .62, n) * (1 - SM(.135, .160, r / settings['scale'])); md = np.median(c[M], 0); kc = np.minimum(md * .45 + A([120, 122, 142.]), 235); c = c + (kc - c) * (G(q, 1.6) * settings['hair_shine'])[..., None]
+    c = compress_highlights(np.clip(c, 0, 255), 205 if rb else 212, settings['bloom'])
+    if kl.any():   # body skin is matched to the face; broad painted shadows are removed, fine lines stay
+        w = kl.astype('f4')[..., None]; kc = lambda q: cv2.resize(G(cv2.resize(q, (512, 512), interpolation=cv2.INTER_AREA), 7), (Z, Z)); base = kc(a * w) / np.maximum(kc(np.repeat(w, 3, 2)), 1e-3); rt = 1 + (np.clip(a / np.maximum(base, 1), .70, 1.06) - 1) * .45; rn = np.clip((base / A(ks, 'f4')) / np.maximum(luminance(base / A(ks, 'f4'))[..., None], .1), .92, 1.06); rn = 1 + (rn - 1) * (1 - G(gl, 6)[..., None]); q = np.clip(1 - ao, 0, 1)[..., None]; skin_share = A(kt, 'f4') * rt * rn * (1 - q * .30 * (1 - A([.92, .74, .72], 'f4'))); c = c * (1 - kw) + np.clip(skin_share, 0, 255) * kw
+    kd = materials['hair' if rb else 'cloth']; lm = np.empty((Z, Z, 4), 'f4'); lm[:] = kd['lm']; lp = folds(c, 26, 1.5, .5) * (.70 + .30 * ao); lm[..., 1] *= lp
+    if not rb:
+        hsv = cv2.cvtColor((np.clip(a, 0, 255) / 255).astype('f4'), cv2.COLOR_RGB2HSV); em = (hsv[..., 0] > 32) & (hsv[..., 0] < 52) & (hsv[..., 1] > .55) & (hsv[..., 2] > .45) & ~kl if settings['metal'] else np.zeros((Z, Z), bool); em = cv2.morphologyEx(em.astype('u1'), cv2.MORPH_OPEN, np.ones((5, 5), 'u1')) > 0; area = em[M].mean()
+        if area > .10: log(f'{tex}: gold color covers {area * 100:.0f}%, too much to be metal, so it is treated as cloth'); em[:] = False
+        lm[em] = materials['metal']['lm']; lm[em, 1] = 128 * np.maximum(lp[em], .7); lm[em, 2] = np.minimum(lm[em, 2], 90); lm[kl] = materials['skin']['lm']; log(f'{tex}: skin {kl[M].mean() * 100:.0f}%, gold {em[M].mean() * 100:.0f}% of used texels')
+    return np.clip(c, 0, 255), kd['alpha'], lm, M
+
+
+# ---------- iris
+def iris_texture(assembly, log):
+    """the model's iris seen from the front, transferred to the character's iris shape"""
+    ir, S = assembly.iris, assembly.S; lo, hi = ir['box']; z = Z; b = ir['b']; base = np.zeros((z, z, 3), 'f4'); positions = np.zeros((z, z, 2), 'f4'); mask = np.zeros((z, z), bool); disc = None
+    for g, f in ir['parts']:
+        UV = (b['UV'] - lo) / np.maximum(hi - lo, 1e-6) * .92 + .04; f = f[b['P'][f][:, :, 0].mean(1) > 0]; cp = islands(b['P'], f)
+        for k in range(cp.max() + 1):
+            q = f[cp == k]; x = b['P'][np.unique(q)]
+            if disc is None: disc = (x.min(0), x.max(0))
+            p = np.c_[(b['P'][:, 0] - disc[0][0]) / (disc[1][0] - disc[0][0]), (b['P'][:, 1] - disc[0][1]) / (disc[1][1] - disc[0][1]), b['UV']]; w, m = raster(UV, q, z, p); m &= ~mask; t = read_image(g['tex']['Diffuse']).astype('f4') if 'Diffuse' in g['tex'] else None
+            if t is not None: base[m] = sample(t, w[m][:, 2:4])[:, :3]
+            positions[m] = w[m][:, :2]; mask |= m
+    if assembly.iris_s is None: log("The model's iris was not recognised; the example's iris colors are kept."); return fill_outside(base, mask)
+    n = 768; _, ib, _, c, sz = assembly.iris_s[1]; im = np.zeros((n, n, 3), 'f4'); zb = np.full((n, n), -9., 'f4'); ms = np.zeros((n, n), bool); eye = A([a == 'eye' for a, _ in S.meaning])
+    for bi, (bg, j) in enumerate(zip(S.parts, assembly.kind)):
+        if j != 'face' or bg['image'] is None: continue
+        P, F = bg['P'], bg['F']; m = (np.abs(P[F].mean(1)[:, :2] - c[:2]) < sz[:2] * .6).all(1) & (bg['B'][:, eye].sum(1)[F].mean(1) > .3 if eye.any() else bi == ib)
+        if not m.any(): continue
+        q = (P[:, :2] - c[:2]) / sz[:2] + .5; w, k = raster(np.clip(q, .0005, .9995), F[m][np.argsort(P[F[m]][:, :, 2].mean(1))], n, np.c_[bg['UV'], P[:, 2]]); k &= w[..., 2] > zb; im[k] = sample(np.asarray(S.image[bg['image']]), w[k][:, :2])[:, :3]; zb[k] = w[k][:, 2]; ms |= k
+    if ms.mean() < .2: log("The model's iris is too small to transfer; the example's iris colors are kept."); return fill_outside(base, mask)
+    im = fill_outside(im, ms); x = np.clip(positions, 0, .999); g = cv2.remap(im, (x[..., 0] * (n - 1)).astype('f4'), (x[..., 1] * (n - 1)).astype('f4'), cv2.INTER_CUBIC); g = np.where(mask[..., None], g, 0); highlight = (base.min(-1) > 215) & mask; g = np.where(highlight[..., None], base, g); log("The model's iris was transferred to the character's iris shape"); return np.clip(fill_outside(g, mask), 0, 255)
+
+
+# ---------- face
+def _eye_whites(a):
+    """the two eye whites in a face texture: [(x, y, width, height)], left then right, as fractions of the side"""
+    h, w = a.shape[:2]; m = (a[..., :3].min(-1) > 222) & (np.ptp(a[..., :3].astype(int), axis=-1) < 22); V, U = np.mgrid[0:h, 0:w]; m &= (V > .42 * h) & (V < .72 * h) & (U > .2 * w) & (U < .8 * w); m = cv2.morphologyEx(m.astype('u1'), cv2.MORPH_CLOSE, np.ones((9, 9), 'u1')); n, _, st, ce = cv2.connectedComponentsWithStats(m); k = [i for i in range(1, n) if st[i, 4] > .0015 * h * w]
+    if len(k) < 2: return None
+    k = sorted(k, key=lambda i: -st[i, 4])[:2]; k = sorted(k, key=lambda i: ce[i][0]); return [((st[i, 0] + st[i, 2] / 2) / w, (st[i, 1] + st[i, 3] / 2) / h, st[i, 2] / w, st[i, 3] / h) for i in k]
+
+
+def _best_face(fs, hair, log):
+    """if the example mod has several face textures, use the one whose brows are closest to the model's hair color"""
+    q = [read_image(f)[..., :3].astype('f4') for f in fs]; q = [x for x in q if x.shape == q[0].shape]
+    if len(q) < 2 or len(q) != len(fs): return fs[0]
+    # a variant with another skin tone would not match the neck and body
+    base = _face_skin(q[0]); same = [k for k, x in enumerate(q) if base is None or (c := _face_skin(x)) is not None and np.abs(c - base).max() < 10] or [0]; q, fs = [q[k] for k in same], [fs[k] for k in same]
+    if len(q) < 2: log(f'Base face texture: {os.path.basename(fs[0])}'); return fs[0]
+    h, w = q[0].shape[:2]; V, U = np.mgrid[0:h, 0:w]; m = (np.max(q, 0) - np.min(q, 0)).max(-1) > 24; m &= (V > .70 * h) | (V < .16 * h)
+    if m.sum() < 200: return fs[0]
+    j = [np.linalg.norm(x[m].mean(0) - hair) for x in q]; i = int(np.argmin(np.round(j, 1))); log(f'Base face texture: {os.path.basename(fs[i])}'); return fs[i]
+
+
+def _blend_face(t, eyes, hair, log):
+    """the example's face is painted for its own hair: fade its baked bangs shadow and give brows and lashes the model's hair color"""
+    base = _face_skin(t)
+    if base is None: return t
+    V, U = np.mgrid[0:Z, 0:Z].astype('f4') / Z; vt = (eyes[0][1] + eyes[1][1]) / 2; lum = luminance(t); mx, mn = t.max(-1), t.min(-1); chroma = t / np.maximum(lum, 1)[..., None]; sb = base / luminance(base)
+    skin = (np.abs(chroma - sb).max(-1) < .26) & (lum > .62 * luminance(base)) & (t[..., 0] >= t[..., 2]) & (mn < 250); skin = cv2.morphologyEx(skin.astype('u1'), cv2.MORPH_OPEN, np.ones((5, 5), 'u1')) > 0
+    n, lab, st, _ = cv2.connectedComponentsWithStats(skin.astype('u1')); face = lab == 1 + int(np.argmax(st[1:, 4])) if n > 1 else skin
+    # brows and lashes: painted pieces in the upper corners, outside the face itself
+    piece = ~face & (V > vt + .17); piece = cv2.morphologyEx(piece.astype('u1'), cv2.MORPH_OPEN, np.ones((7, 7), 'u1')) > 0
+    drawn = piece & ~((np.abs(chroma - sb).max(-1) < .55) & (lum > 95) & (t[..., 0] > t[..., 1] * 1.12)); c = t.copy()
+    if drawn.any():
+        h = np.asarray(hair, 'f4'); h = h * min(.55, 62 / max(luminance(h), 1)); shade = .62 + .55 * np.clip(lum / 200, 0, 1); w = G(drawn.astype('f4'), 1)[..., None]; c = c * (1 - w) + np.clip(h * shade[..., None], 0, 255) * w
+    # only skin darker than the base color is faded, pixel by pixel; mouth, nose, eyelid pieces and the lower swatches stay as drawn
+    ut = (eyes[0][0] + eyes[1][0]) / 2; near = np.minimum(*[np.hypot((U - e[0]) / (e[2] * .80), (V - e[1]) / (e[3] * 1.05)) for e in eyes])
+    tone = SM(.52, .34, np.abs(chroma - sb).max(-1)) * SM(.40, .52, lum / luminance(base)) * SM(1.0, .97, lum / luminance(base)); lines = (np.abs(U - ut) < .075) & (V < vt) & (V > vt - .28)
+    swatch = ((V < .185) & (U < .14)) | ((V < .135) & (U > .57))
+    w = tone * SM(1.0, 1.06, t[..., 0] / np.maximum(t[..., 2], 1)) * SM(.85, 1.35, near) * (1 - SM(.26, .40, np.abs(U - ut)) * SM(.76, .90, V)) * ~swatch * ~drawn * ~lines; w = (G(w, 1.5) * .87)[..., None]; c = c + (base - c) * w
+    log(f'Face blended: shading faded on {float((w > .4).mean()) * 100:.0f}% and brows and lashes recolored on {float(drawn.mean()) * 100:.1f}% of the texture'); return np.clip(c, 0, 255)
+
+
+def _tint_face(t, target, log):
+    """shift the face skin to the chosen skin color, so face, neck and body match; eye whites, brows, lashes and mouth pieces keep their colors"""
+    base = _face_skin(t)
+    if target is None or base is None or np.abs(A(target, float) - base).max() < 4: return t
+    V, U = np.mgrid[0:Z, 0:Z].astype('f4') / Z; lum = luminance(t); warm = t[..., 0] / np.maximum(t[..., 2], 1); rb = base[0] / base[2] - 1
+    swatch = ((V < .185) & (U < .14)) | ((V < .135) & (U > .57)); w = SM(1 + .25 * rb, 1 + .6 * rb, warm) * SM(.30, .48, lum / luminance(base)) * ~(swatch & (np.abs(t / np.maximum(lum, 1)[..., None] - base / luminance(base)).max(-1) > .12))
+    log(f'Face skin shifted from {base.astype(int).tolist()} to {A(target).astype(int).tolist()}'); return np.clip(t * (1 + (A(target, 'f4') / base - 1) * G(w, 1)[..., None]), 0, 255)
+
+
+def face_texture(S, C, assembly, settings, log):
+    """the example's face texture is the base; the model's eye makeup and face marks are moved over using both eyes as anchors"""
+    if not C.face: log("The example mod has no face texture; the character's face is not changed."); return None
+    f = settings.get('base_face'); f = f if f and os.path.isfile(f) else _best_face(C.face['files'], settings['hair_color'], log); d = read_image(f); alpha = cv2.resize(d[..., 3], (Z, Z), interpolation=cv2.INTER_LINEAR); t = cv2.resize(d[..., :3].astype('f4'), (Z, Z), interpolation=cv2.INTER_CUBIC); et = _eye_whites(np.clip(t, 0, 255))
+    if et is None: log('The eyes in the example face texture could not be located; makeup is not transferred.'); return _tint_face(np.clip(t, 0, 255), settings.get('skin_color'), log), alpha
+    t = _tint_face(_blend_face(np.clip(t, 0, 255), et, settings['hair_color'], log), settings.get('skin_color'), log)
+    candidates = []
+    for b, j in zip(S.parts, assembly.kind):
+        if j == 'face' and b['image'] is not None and len(b['F']) > 400:
+            s = cv2.resize(np.asarray(S.image[b['image']]), (Z, Z), interpolation=cv2.INTER_CUBIC); e = _eye_whites(s)
+            if e: candidates.append((len(b['F']), s.astype('f4'), e))
+    if not candidates or settings['makeup'] <= 0: log("The model's makeup is not transferred (its face texture layout was not recognised)." if not candidates else 'Face makeup is turned off.'); return np.clip(t, 0, 255), alpha
+    _, s, es = max(candidates, key=lambda x: x[0]); k = (es[1][0] - es[0][0]) / (et[1][0] - et[0][0]); us, ut = (es[0][0] + es[1][0]) / 2, (et[0][0] + et[1][0]) / 2; vs, vt = (es[0][1] + es[1][1]) / 2, (et[0][1] + et[1][1]) / 2
+    V, U = np.mgrid[0:Z, 0:Z].astype('f4') / Z; mx, my = us + (U - ut) * k, vs + (V - vt) * k; w = cv2.remap(s, mx.astype('f4') * Z, my.astype('f4') * Z, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    skin_share = looks_like_skin(np.clip(w, 0, 255)) & (w[..., 0] > 150); lb = 60; g = skin_share.astype('f4'); ds = G(w * g[..., None], lb) / np.maximum(G(g, lb), 1e-3)[..., None]; r = np.clip(w / np.maximum(ds, 1), 0, 1.15)
+    lm = 1 - np.clip(luminance(r), 0, 1); mr = np.clip((r[..., 0] - r[..., 1] - .05) / .16, 0, 1); jr = np.minimum(*[np.hypot((U - e[0]) / (e[2] * .95), (V - e[1]) / (e[3] * 1.35)) for e in et]); wm = np.hypot((U - ut) / .40, (V - vt - .02) / .34) < 1; sk = skin_share | (mr > .3)
+    makeup = np.clip(mr * 1.3, 0, 1) * SM(1.45, .75, jr) * sk * (jr > .45) * settings['makeup']; marks = SM(.30, .55, lm) * (V > vt + .085) * (np.abs(U - ut) < .16) * wm * (luminance(np.clip(w, 0, 255)) < 150) * (V < vt + .30) * min(settings['makeup'], 1)
+    dk = luminance(np.clip(t, 0, 255)) < 120; makeup *= ~dk & ~((np.clip(t, 0, 255).min(-1) > 205) & (jr < .9)); c = t * (1 - G(makeup, 1.2)[..., None] * .8) + t * np.clip(r, .3, 1.05) * G(makeup, 1.2)[..., None] * .8; tw = G(marks, .7)[..., None]; c = c * (1 - tw) + np.clip(w, 0, 255) * tw; log(f'Eye makeup {float((makeup > .2).mean()) * 100:.1f}% and face marks {float((marks > .5).mean()) * 100:.2f}% transferred'); return np.clip(c, 0, 255), alpha

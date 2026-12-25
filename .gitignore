@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Made by OtoMod: previews, backups, saved projects (they contain your folder paths) and finished mods
+otomod/work/
+otomod/projects/*
+!otomod/projects/.gitkeep
+output/
+
+# Downloaded separately
+otomod/weights/*
+!otomod/weights/.gitkeep
+
+# Other people's work: models, example mods and game files do not belong in this repository
+model/
+char/
+*.glb
+*.dds
+*.buf
+*.ib
+*.zip
