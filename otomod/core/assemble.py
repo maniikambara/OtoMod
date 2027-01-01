@@ -227,7 +227,7 @@ class Assembly:
         r = body_fit.reference(s.R) if s.a['body_fit'] > 0 else None
         if r is None: body_fit.level_shoulders(s)
         else: body_fit.fit(s, r); body_fit.nape(s, r); body_fit.round_shoulders(s, r); body_fit.bend(s, r)
-        skirt.follow(s, s.a['skirt_follow']); sway.flow(s, s.a['flow']); sway.hold_armlets(s)
+        skirt.follow(s, s.a['skirt_follow']); skirt.lay(s, s.a['skirt_follow']); sway.flow(s, s.a['flow']); sway.hold_armlets(s)
 
     def _leg_gap(s, ts):
         """legs and shoes wider than the character's body are moved outwards so left and right do not touch"""

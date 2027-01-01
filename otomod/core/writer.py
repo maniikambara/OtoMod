@@ -10,7 +10,7 @@ COPYRIGHTS = {'Granblue Fantasy: Relink': 'Granblue Fantasy: Relink, its charact
 
 def back_faces(O, blender, tmp, log=print):
     """The game draws only the front of a triangle. Thin open cloth (sashes, panels, a hat brim) would show its dark outline from behind, so
-    triangles whose back can be seen get a second side: the same points 0.4 mm further back, without an outline."""
+    triangles whose back can be seen get a second side: the same points a little further back, without an outline."""
     big = [o for o in O if o['material_class'] in ('cloth', 'hair') and not o.get('AO') and len(o['F'])]
     if not big: return
     seen = _exposure(O, [(o['P'], -o['n']) for o in big], blender, tmp); added = 0; lined = _lining(big)
@@ -18,7 +18,8 @@ def back_faces(O, blender, tmp, log=print):
         w = islands(o['P'], o['F']); F = o['F']; e = np.sort(weld(o['P'])[F][:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1); _, i, c = np.unique(e, axis=0, return_inverse=True, return_counts=True); border = (c[i.ravel()] == 1).reshape(-1, 3).sum(1)
         n = w.max() + 1; area = np.bincount(w, minlength=n); open_edges = np.bincount(w, border, n); vis = a[F].mean(1); share = np.bincount(w, vis > .42, n) / np.maximum(area, 1); z = (open_edges > 0)[w] & ((vis > .42) | (share[w] > .6) & (vis > .15)) & ~own; o['front'] = len(F); m = len(o['P']); web = np.minimum(o['D'][:, o['legs'][0]], o['D'][:, o['legs'][1]]) > .03 if o.get('legs') else np.zeros(m, bool); z |= web[F].any(1) & ~own   # web: cloth stretched between the legs, seen from both sides
         if not z.any(): continue
-        u, j = np.unique(F[z], return_inverse=True); o['edge'] = np.r_[np.where(web, 0., 1.), np.zeros(len(u))]; P = o['P'][u] - o['n'][u] * np.where(web[u], .00005, .0004)[:, None]; new = {'P': P, 'n': -o['n'][u], 't': -o['t'][u], 'N0': -o['N0'][u]}
+        u, j = np.unique(F[z], return_inverse=True); o['edge'] = np.r_[np.where(web, 0., 1.), np.zeros(len(u))]; back = o['n'][u] * .0004; flat = web[u] & (np.abs(o['n'][u][:, 2]) > .2); back[web[u]] *= .125; back[flat] = np.c_[np.zeros((int(flat.sum()), 2)), np.sign(o['n'][u][flat, 2]) * .0015]; P = o['P'][u] - back;   # cloth pulled apart by a stride turns its face to the side: only a step straight back stays behind it in both strides
+        new = {'P': P, 'n': -o['n'][u], 't': -o['t'][u], 'N0': -o['N0'][u]}
         for k in ('P', 'n', 't', 'N0', 'UV', 'D', 'i', 'w'): o[k] = np.concatenate([o[k], new.get(k, o[k][u])])
         o['F'] = np.concatenate([F, j.reshape(-1, 3)[:, ::-1] + m]); added += int(z.sum())
     log(f'Second side added to {added} thin cloth triangles whose back can be seen')
