@@ -4,6 +4,7 @@ from .optimize import reorder, shrink_flat
 from .base import *
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+VERTEX_SHADE = .15   # the game stores full light in nearly every vertex; the shading is painted into the textures
 COPYRIGHTS = {'Granblue Fantasy: Relink': 'Granblue Fantasy: Relink, its characters, models and textures: (c) Cygames, Inc.', 'NIKKE': 'GODDESS OF VICTORY: NIKKE, its characters, models and textures: (c) SHIFT UP Corp.', 'Honor of Kings': 'Honor of Kings, its characters, models and textures: (c) Tencent / TiMi Studio Group. Published globally by Level Infinite.', 'Arena of Valor': 'Arena of Valor, its characters, models and textures: (c) Tencent / TiMi Studio Group. Published by Garena and Level Infinite.', 'Zenless Zone Zero': 'Zenless Zone Zero, its characters, models and textures: (c) HoYoverse.', 'Honkai: Star Rail': 'Honkai: Star Rail, its characters, models and textures: (c) HoYoverse.', 'Honkai Impact 3rd': 'Honkai Impact 3rd, its characters, models and textures: (c) HoYoverse.', 'Wuthering Waves': 'Wuthering Waves, its characters, models and textures: (c) Kuro Games.'}
 
 
@@ -33,26 +34,41 @@ def _lining(big, gap=.004):
     return r
 
 
+def _open_sky(blender, tmp, P, N, V, F):
+    """how much of the surroundings each point sees, 0 to 1. Blender casts the rays on one processor core, so the points are shared out over a few"""
+    n = min(4, max(1, (os.cpu_count() or 2) // 3)) if len(P) > 20000 else 1; jobs = []
+    for c, x in enumerate(np.array_split(np.arange(len(P)), n)):
+        i, o = os.path.join(tmp, f'rays{c}.npz'), os.path.join(tmp, f'rays{c}.npy'); np.savez(i, P=P[x], N=N[x], V=V, F=F, far=.22)
+        jobs.append((subprocess.Popen([blender, '-b', '--factory-startup', '--python-exit-code', '1', '-P', os.path.join(HERE, 'bl_ao.py'), '--', i, o], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', creationflags=0x08000000), o))
+    said = [j.communicate()[0] for j, _ in jobs]; bad = next((t for (j, _), t in zip(jobs, said) if j.returncode), None)
+    if bad is not None: raise ModError('Blender failed to compute shading: ' + bad[-400:])
+    return np.concatenate([np.load(o) for _, o in jobs])
+
+
 def _exposure(O, points, blender, tmp):
-    V = np.concatenate([o['P'] for o in O]); of = np.cumsum([0] + [len(o['P']) for o in O]); F = np.concatenate([o['F'] + k for o, k in zip(O, of)]); i, k = os.path.join(tmp, 'back.npz'), os.path.join(tmp, 'back.npy'); np.savez(i, P=np.concatenate([p for p, _ in points]), N=np.concatenate([n for _, n in points]), V=V, F=F, far=.22)
-    r = subprocess.run([blender, '-b', '--factory-startup', '--python-exit-code', '1', '-P', os.path.join(HERE, 'bl_ao.py'), '--', i, k], capture_output=True, text=True, errors='replace', creationflags=0x08000000)
-    if r.returncode: raise ModError('Blender failed to check the backs of the cloth: ' + (r.stderr or r.stdout)[-400:])
-    return np.split(np.load(k), np.cumsum([len(p) for p, _ in points])[:-1])
+    V = np.concatenate([o['P'] for o in O]); of = np.cumsum([0] + [len(o['P']) for o in O]); F = np.concatenate([o['F'] + k for o, k in zip(O, of)]); 
+    return np.split(_open_sky(blender, tmp, np.concatenate([p for p, _ in points]), np.concatenate([n for _, n in points]), V, F), np.cumsum([len(p) for p, _ in points])[:-1])
 
 
 def ambient_occlusion(O, blender, tmp):
     """per-vertex ambient occlusion through Blender"""
-    V = np.concatenate([o['P'] for o in O]); of = np.cumsum([0] + [len(o['P']) for o in O]); F = np.concatenate([o['F'] + k for o, k in zip(O, of)]); N = np.concatenate([o['n'] for o in O]); i, k = os.path.join(tmp, 'ao.npz'), os.path.join(tmp, 'ao.npy'); np.savez(i, P=V, N=N, V=V, F=F, far=.22)
-    r = subprocess.run([blender, '-b', '--factory-startup', '--python-exit-code', '1', '-P', os.path.join(HERE, 'bl_ao.py'), '--', i, k], capture_output=True, text=True, errors='replace', creationflags=0x08000000)
-    if r.returncode: raise ModError('Blender failed to compute shading: ' + (r.stderr or r.stdout)[-400:])
-    a = np.load(k)
+    V = np.concatenate([o['P'] for o in O]); of = np.cumsum([0] + [len(o['P']) for o in O]); F = np.concatenate([o['F'] + k for o, k in zip(O, of)]); N = np.concatenate([o['n'] for o in O])
+    a = _open_sky(blender, tmp, V, N, V, F)
     for o, x, y in zip(O, of, of[1:]): q = smooth_weights(o['P'], o['F'], a[x:y].astype(float)[:, None], 2)[:, 0]; o['ao'] = np.ones(len(q)) if o.get('AO') else sm(.10, .60, q)
 
 
 def prepare(O, materials):
     for o in O:
         o['n'], o['t'] = normals_and_outline(o['P'], o['F'], o['N0']); o['i'], o['w'] = top_four(o['D'])
-        if not (np.isfinite(o['P']).all() and np.isfinite(o['w']).all()): raise ModError(f'Part {o["tag"]} produced invalid numbers.')
+        if not all(np.isfinite(o[k]).all() for k in ('P', 'w', 'n', 't', 'UV')): raise ModError(f'Part {o["tag"]} produced invalid numbers.')
+    _shared_outline([o for o in O if o['slot'] in ('hair', 'body') and o['tex'] not in ('Neck', 'Cap') and len(o['F'])])
+
+
+def _shared_outline(W):
+    """pieces that meet share the direction of their outline, or it splits along the border"""
+    if len(W) < 2: return
+    cut = np.cumsum([len(o['P']) for o in W])[:-1]; P = np.concatenate([o['P'] for o in W]); w = weld(P, 1e-4); of = np.r_[0, cut]; X = corner_sum(P, np.concatenate([o['F'] + k for o, k in zip(W, of)]), w); part = np.repeat(np.arange(len(W)), [len(o['P']) for o in W]); lo, hi = np.full(len(X), len(W)), np.zeros(len(X), int); np.minimum.at(lo, w, part); np.maximum.at(hi, w, part); long = np.linalg.norm(X, axis=1); X = unit(X)
+    for o, q in zip(W, np.split(w, cut)): z = (lo[q] != hi[q]) & (long[q] > 1e-3) & ((X[q] * o['n']).sum(1) > .1); o['t'] = np.where(z[:, None], X[q], o['t'])
 
 
 def _jitter_uv(F, U, r=.002):
@@ -66,6 +82,8 @@ def export(O, OUT, X, base, materials, outline):
     """base: [(name, example component, [draw names])]. Returns index ranges per draw."""
     st = {}
     for nm, b, gb in base:
+        need = sum(len(o['P']) for o in O if o['draw'][0] == nm)
+        if not b['hash']['vlr'] and need > b['n']: raise ModError(f"The example mod has no vertex limit section for {nm}. The new mesh has {need} points and the game's own {b['n']}, so the game would cut it off. Use another example mod, or download the character's original files.")
         pp, bb, tt, of = [], [], [], 0
         for g in gb:
             ib, r, pos = [], [], 0
@@ -73,7 +91,7 @@ def export(O, OUT, X, base, materials, outline):
                 n = len(o['P'])
                 if o['i'].max() >= b['D'].shape[1]: raise ModError(f'Bone number in {o["tag"]} does not exist in the character skeleton.')
                 p = np.zeros(n, PD); p['p'] = o['P'] * FX; p['n'] = o['n'] * FX; p['t'] = np.c_[o['t'] * FX, -np.ones(n)]; w = np.zeros(n, BD); w['w'] = o['w']; w['i'] = o['i']; k = materials['skin' if o['material_class'] == 'skin' else 'hair' if o['material_class'] in ('hair', 'eye') else 'cloth']['c']; T = np.zeros(n, np.dtype([('c', 'u1', 4), ('uv', 'f4', ((b['stride'] - 4) // 4,))]))
-                T['c'][:, 0] = (255 * (.5 + .5 * o['ao'])).round(); T['c'][:, 1:3] = k[1:3]; T['c'][:, 3] = np.clip(k[3] * outline * o['alpha'] * o.get('edge', 1.), 0, 255); T['uv'] = np.tile(_jitter_uv(o['F'], o['UV']), (1, (b['stride'] - 4) // 8)); pp.append(p); bb.append(w); tt.append(T); ib.append(o['F'][:, ::-1] + of); of += n
+                T['c'][:, 0] = (255 * (1 - VERTEX_SHADE * (1 - o['ao']))).round(); T['c'][:, 1:3] = k[1:3]; T['c'][:, 3] = np.clip(k[3] * outline * o['alpha'] * o.get('edge', 1.), 0, 255); T['uv'] = np.tile(_jitter_uv(o['F'], o['UV']), (1, (b['stride'] - 4) // 8)); pp.append(p); bb.append(w); tt.append(T); ib.append(o['F'][:, ::-1] + of); of += n
                 if r and r[-1][0] == o['tex']: r[-1][1] += int(o['F'].size); r[-1][3] += ', ' + o['tag']
                 else: r.append([o['tex'], int(o['F'].size), pos, o['tag']])
                 pos += int(o['F'].size)
@@ -98,7 +116,7 @@ def write_ini(OUT, X, heading, C, base, st, mat, face):
             for tx, n_, a, tag in r:
                 D, M = mat[tx]; w(f'; {tag}\nResource\\GIMI\\Diffuse = ref Resource{X}{D}')
                 if not (tx == 'Eyes' and 'LightMap' not in g['tex']): w(f'Resource\\GIMI\\LightMap = ref Resource{X}{M}')   # eyes drawn on their own have only a color
-                if 'NormalMap' in g['tex']: w(f'Resource\\GIMI\\NormalMap = ref Resource{X}NormalMap')
+                if 'NormalMap' in g['tex'] or g.get('needs_normal'): w(f'Resource\\GIMI\\NormalMap = ref Resource{X}NormalMap')
                 w(f'run = CommandList\\GIMI\\SetTextures\ndrawindexed = {n_}, {a}, 0')
             w('')
     for b in C.base:
@@ -126,23 +144,42 @@ def write_readme(OUT, p, S, C):
 
 
 def pack_and_verify(OUT, zipf, name, X, C, base):
-    """make the zip, extract it again and match every file with the .ini"""
-    os.makedirs(os.path.dirname(zipf), exist_ok=True); pending = zipf + '.new'
+    """make the zip, extract it again and match every file with the .ini; the old zip stays until the new one has passed"""
+    pending = zipf + '.new'
+    try: return _pack_and_verify(OUT, zipf, pending, name, X, C, base)
+    finally:
+        if os.path.isfile(pending): os.remove(pending)
+
+
+def _picture_faults(b):
+    """what is wrong with a .dds file, or None"""
+    if b[:4] != b'DDS ' or b[84:88] != b'DX10': return 'is not a DX10 .dds'
+    h, w = struct.unpack_from('<II', b, 12); mips, = struct.unpack_from('<I', b, 28); f, = struct.unpack_from('<I', b, 128); block = {98: 16, 99: 16, 71: 8, 72: 8, 28: 0, 29: 0}.get(f)
+    if block is None: return f'has format {f}'
+    size = 148
+    for _ in range(mips): size += max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * block if block else w * h * 4; w, h = max(1, w // 2), max(1, h // 2)
+    if mips != max(struct.unpack_from('<II', b, 12)).bit_length(): return f'has {mips} sizes'
+    return None if size == len(b) else f'has {len(b)} bytes instead of {size}'
+
+
+def _pack_and_verify(OUT, zipf, pending, name, X, C, base):
+    os.makedirs(os.path.dirname(zipf), exist_ok=True)
     for n in os.listdir(OUT):
         if n.endswith('.dds') and (small := shrink_flat(open(os.path.join(OUT, n), 'rb').read())): open(os.path.join(OUT, n), 'wb').write(small)
-    with zipfile.ZipFile(pending, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as f: [f.write(os.path.join(OUT, n), name + '/' + n) for n in sorted(os.listdir(OUT))]
+    with zipfile.ZipFile(pending, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as f: [f.write(os.path.join(OUT, n), name + '/' + n) for n in sorted(os.listdir(OUT))]
     def check(ok, m):
         if not ok: raise ModError('Zip verification failed: ' + m)
     with tempfile.TemporaryDirectory() as tmp:
         with zipfile.ZipFile(pending) as f: check(f.testzip() is None, 'damaged zip'); f.extractall(tmp)
         d = os.path.join(tmp, name); t = open(os.path.join(d, f'{X}.ini'), encoding='utf-8').read(); fl = set(os.listdir(d)); every = '\n'.join(open(os.path.join(d, x), encoding='utf-8').read() for x in fl if x.endswith('.ini')); ref = set(re.findall(r'^(?:filename|cs) = (\S+)', every, re.M)); check(ref == {x for x in fl if not x.endswith('.ini')} - {'README.txt'}, f'files do not match the .ini: {ref ^ fl}')
-        sections = re.findall(r'^\[(\w+)\]', t, re.M); check(len(sections) == len(set(sections)), 'duplicate .ini section names'); rs = {s for s in sections if s.startswith('Resource')}; us = set(re.findall(rf'(Resource{X}\w+)$', t, re.M)); check(us == rs, f'Resources do not match: {us ^ rs}'); check('orfix' not in t.lower() and 'd3dx' not in t.lower(), 'contains ORFix/d3dx'); hs = set(re.findall(r'hash = (\w+)', every)); check(hs <= C.known_hashes, f'hashes not from the example mod: {hs - C.known_hashes}'); kn = re.findall(r'hash = (\w+)\n(?:match_first_index = (\d+))?', t); check(len(kn) == len(set(kn)), 'duplicate hashes'); facts = {}
+        sections = re.findall(r'^\[(\w+)\]', t, re.M); check(len(sections) == len(set(sections)), 'duplicate .ini section names'); rs = {s for s in sections if s.startswith('Resource')}; us = set(re.findall(rf'(Resource{X}\w+)$', t, re.M)); check(us == rs, f'Resources do not match: {us ^ rs}'); check('orfix' not in t.lower() and 'd3dx' not in t.lower(), 'contains ORFix/d3dx'); hs = set(re.findall(r'hash = (\w+)', every)); check(hs <= C.known_hashes, f'hashes not from the example mod: {hs - C.known_hashes}'); kn = re.findall(r'hash = (\w+)\n(?:match_first_index = (\d+))?', t); check(len(kn) == len(set(kn)), 'duplicate hashes'); facts = {}; lines = [l.strip().lower() for l in every.splitlines()]; check(sum(l.startswith('if ') for l in lines) == lines.count('endif'), 'an if without endif in the .ini'); check(all(re.fullmatch('[0-9a-fA-F]{8}', h) for h in hs), 'a hash is not 8 hexadecimal digits')
         for nm, b, _ in base:
-            P, B = np.fromfile(os.path.join(d, f'{X}{nm}Position.buf'), PD), np.fromfile(os.path.join(d, f'{X}{nm}Blend.buf'), BD); n = len(P); check(len(B) == n and os.path.getsize(os.path.join(d, f'{X}{nm}Texcoord.buf')) == n * b['stride'] and f'draw = {n}, 0' in t, 'vertex counts differ'); check(np.abs(B['w'].sum(1) - 1).max() < 1e-4 and B['i'].max() < b['D'].shape[1], 'invalid weights'); check(np.isfinite(P['p']).all() and np.abs(np.linalg.norm(P['n'], axis=1) - 1).max() < 2e-3, 'invalid positions or normals'); facts['vertices ' + nm] = n
+            P, B = np.fromfile(os.path.join(d, f'{X}{nm}Position.buf'), PD), np.fromfile(os.path.join(d, f'{X}{nm}Blend.buf'), BD); n = len(P); check(len(B) == n and os.path.getsize(os.path.join(d, f'{X}{nm}Texcoord.buf')) == n * b['stride'] and f'draw = {n}, 0' in t, 'vertex counts differ'); check(B['w'].min() >= 0 and np.abs(B['w'].sum(1) - 1).max() < 1e-4 and B['i'].max() < b['D'].shape[1], 'invalid weights'); check(np.isfinite(P['p']).all() and np.abs(np.linalg.norm(P['n'], axis=1) - 1).max() < 2e-3, 'invalid positions or normals'); T = np.fromfile(os.path.join(d, f'{X}{nm}Texcoord.buf'), np.dtype([('c', 'u1', 4), ('uv', 'f4', ((b['stride'] - 4) // 4,))]))['uv']; check(np.isfinite(T).all() and np.abs(T).max() < 64, 'invalid texture coordinates'); t3 = np.linalg.norm(P['t'][:, :3], axis=1); check(np.isfinite(P['t']).all() and np.abs(t3 - 1).max() < 1e-2, 'invalid outline directions'); far = np.ptp(b['P'], axis=0).max(); check((np.ptp(P['p'], axis=0) < 3 * far + .5).all(), 'a point lies far outside the body'); check(b['hash']['vlr'] is None or f'override_vertex_count = {n}' in t, 'vertex limit missing')
+            facts['vertices ' + nm] = n
             for g in b['image']:
                 q = os.path.join(d, f'{X}{nm}{g["name"]}.ib')
                 if not os.path.isfile(q): continue
                 I = np.fromfile(q, 'u4'); r = [tuple(map(int, m)) for m in re.findall(r'drawindexed = (\d+), (\d+), 0', t.split(f'[TextureOverride{X}{nm}{g["name"]}]')[1].split('\n[')[0])]; check(I.max() < n and sum(x for x, _ in r) == len(I) and all(a[0] + a[1] == c[1] for a, c in zip(r, r[1:])), f'index range of {g["name"]} is wrong'); facts[f'triangles {nm} {g["name"]}'] = len(I) // 3
         for g in fl:
-            if g.endswith('.dds'): h, w = struct.unpack_from('<II', open(os.path.join(d, g), 'rb').read(20), 12); check(1080 <= min(h, w) and max(h, w) <= 2048, f'size of {g} {w}x{h}')
-    os.replace(pending, zipf); return dict(facts, files=len(fl), MB=round(os.path.getsize(zipf) / 1e6, 1), MD5=hashlib.md5(open(zipf, 'rb').read()).hexdigest())
+            if g.endswith('.dds'): q = open(os.path.join(d, g), 'rb').read(); h, w = struct.unpack_from('<II', q, 12); fault = _picture_faults(q); check(fault is None, f'{g} {fault}'); light = struct.unpack_from('<I', q, 128)[0] in (29, 72, 99); check(light == g.endswith('Diffuse.dds'), f'{g} has the wrong color format'); check(1080 <= min(h, w) and max(h, w) <= 2048, f'size of {g} {w}x{h}')
+    size = lambda e: sum(os.path.getsize(os.path.join(OUT, x)) for x in fl if x.endswith(e)) / 1e6; os.replace(pending, zipf); return dict(facts, files=len(fl), **{'graphics memory MB': round(size(('.dds', '.buf', '.ib')))}, MB=round(os.path.getsize(zipf) / 1e6, 1), MD5=hashlib.md5(open(zipf, 'rb').read()).hexdigest())

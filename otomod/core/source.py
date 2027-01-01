@@ -14,11 +14,11 @@ def meaning(name):
     n = re.sub(r'(?<![A-Za-z])([LR])(?=(?:Up|Arm|Fore|Hand|Thigh|Calf|Leg|Foot)[A-Za-z]*)', r'\1 ', n)   # LUpArmTwist = left
     n = re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', n); n = re.sub(r'[_\-.:|]+', ' ', n).lower().strip()
     t = n.split(); side = 'L' if 'left' in t or 'l' in t else 'R' if 'right' in t or 'r' in t else ''
-    g = re.sub(r'\b(left|right|l|r)\b', ' ', n); g = re.sub(r'\s+', ' ', g).strip(); r = g.replace(' ', '')
-    if r.endswith('end') or 'nub' in r: return 'tip', side
+    g = re.sub(r'\b(left|right|l|r|c|m)\b', ' ', n); g = re.sub(r'\s+', ' ', g).strip(); r = g.replace(' ', '')
+    if re.search('(?:(?<!b)|(?<=thumb))end$', r) or 'nub' in r: return 'tip', side
     if 'eye' in r and not any(x in r for x in ('brow', 'lid', 'lash')): return 'eye', side
-    if any(x in r for x in ('mouth', 'jaw', 'brow', 'lid', 'lash', 'tongue', 'teeth', 'cheek', 'nose', 'lip')): return 'facial', ''
-    if 'tail' in r and 'pony' not in r and 'twin' not in r and 'coat' not in r: return 'tail', side
+    if any(x in r for x in ('mouth', 'jaw', 'brow', 'lid', 'lash', 'tongue', 'teeth', 'cheek', 'nose')) or re.search(r'(?<![a-z])lips?|(?:upper|lower|top|bot)lip', g): return 'facial', ''
+    if re.search('(?<!de)tail', r) and 'pony' not in r and 'twin' not in r and 'coat' not in r: return 'tail', side
     if 'ear' in t or re.search(r'\bear', g): return 'ear', side
     if any(x in r for x in ('hair', 'bang', 'ponytail', 'braid', 'twintail')): return 'hair', side
     if any(x in r for x in ('weapon', 'prop')): return 'weapon', side
@@ -33,7 +33,7 @@ def meaning(name):
         if 'twist' in r or 'fix' in r or 'adv' in r or 'helper' in r:
             b = 'helper_'
         else: b = ''
-        for a, w in (('thigh', 'thigh|upleg|upperleg|^hip'), ('foot', 'foot|ankle'), ('toe', r'toe|^ball\d*$'), ('calf', 'calf|shin|lowerleg|knee|^leg'), ('forearm', 'fore|lowerarm|elbow'), ('hand', 'hand|wrist'), ('clavicle', 'clavicle|collar|^shoulder$'), ('upper_arm', 'upperarm|uparm|^arm|^bicep')):
+        for a, w in (('thigh', 'thigh|upleg|upperleg|^hip'), ('foot', 'foot|ankle'), ('toe', r'toe|^ball\d*$'), ('calf', 'calf|shin|lowerleg|knee|^leg'), ('forearm', 'fore|lowerarm|elbow'), ('hand', 'hand|wrist'), ('clavicle', 'clavicle|collar|^shoulder$'), ('upper_arm', 'upperarm|uparm|^arm|^bicep|^shldr')):
             if re.search(w, r): return b + a, side
         return 'others', side
     if re.search(r'pelvis|^hips?\b', g): return 'pelvis', ''
@@ -95,6 +95,15 @@ def settle(names, found, parent_of):
             if found[i][0].replace('helper_', '') == want and found[i][1] == sd: return True
             i = parent_of[i]
         return False
+    for sd in 'LR':   # rigs that call the clavicle a scapula and the upper arm a shoulder, or the thigh a leg and the calf a knee
+        at = lambda a: [i for i, x in enumerate(found) if x == (a, sd)]
+        if not at('upper_arm') and at('clavicle') and (blades := [i for i, n in enumerate(names) if found[i] == ('others', sd) and re.search('(?i)scapula', n)]):
+            for i in at('clavicle'): found[i] = ('upper_arm', sd)
+            for i in blades: found[i] = ('clavicle', sd)
+        if not at('thigh') and len(c := at('calf')) >= 2 and (first := [i for i in c if any(above(k, 'calf', sd) for k in c if k != i) and not above(i, 'calf', sd)]): found[first[0]] = ('thigh', sd)
+    if not any(a == 'head' for a, _ in found):   # a spine numbered up to the head: what lies above the shoulders is neck and head
+        line = lambda i: [i, *(line(parent_of[i]) if parent_of[i] >= 0 else [])]; arms = {k for i, x in enumerate(found) if x[0] in ('clavicle', 'upper_arm') for k in line(i)}; high = [i for i, x in enumerate(found) if x[0] == 'spine' and i not in arms and any(k in arms and found[k][0] == 'spine' for k in line(i))]
+        if arms and high: high.sort(key=lambda i: len(line(i))); [found.__setitem__(i, ('neck', '')) for i in high[:-1]]; found[high[-1]] = ('head', '')
     for a, up in (('calf', 'thigh'), ('foot', 'calf'), ('forearm', 'upper_arm'), ('hand', 'forearm')):
         for sd in 'LR':
             k = [i for i, x in enumerate(found) if x == (a, sd)]; ok = [i for i in k if above(i, up, sd)]
@@ -168,6 +177,14 @@ def _depth(parent_of, i):
     return n
 
 
+def _triangles(i, mode):
+    """corner numbers as triangles; mode 5 is a strip, 6 a fan"""
+    if mode == 4: return i[:len(i) // 3 * 3].reshape(-1, 3)
+    k = np.arange(len(i) - 2); F = np.c_[i[k], i[k + 1], i[k + 2]] if mode == 5 else np.c_[np.full(len(k), i[0]), i[k + 1], i[k + 2]]
+    if mode == 5: F[1::2] = F[1::2][:, [1, 0, 2]]
+    return F[(F[:, 0] != F[:, 1]) & (F[:, 1] != F[:, 2]) & (F[:, 0] != F[:, 2])]
+
+
 CORE_BONES = ('pelvis', 'thigh', 'calf', 'foot', 'upper_arm', 'forearm', 'hand', 'head')
 CT = {5120: 'i1', 5121: 'u1', 5122: 'i2', 5123: 'u2', 5125: 'u4', 5126: 'f4'}
 NC = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4, 'MAT4': 16}
@@ -193,7 +210,7 @@ class Source:
         # the bind pose is usually straight; the node pose may be a bent animation pose
         s.bound = V is not None and score[1] < score[0] + .02
         if s.bound: s.pos = A([V[k][:3, 3] for k in s.ix]); log("Using the model's original pose (bind pose)")
-        s._parts(W, log); s._layers(log); s._clear(log); s._upright(log); s._mend(log)
+        s._parts(W, log); s._plain_colors(log); s._layers(log); s._clear(log); s._upright(log); s._mend(log)
         twins = {}   # images with identical content are shared
         for i, g in enumerate(s.image):
             if g is not None: twins[i] = next((k for k in range(i) if s.image[k] is not None and s.image[k].size == g.size and s.image[k].tobytes() == g.tobytes()), i)
@@ -279,6 +296,21 @@ class Source:
         core = [k for k, (a, _) in enumerate(s.meaning) if a in ('pelvis', 'spine')]   # soft bones that hang from the armature itself belong to the nearest part of the torso
         for i, (a, _) in enumerate(s.meaning):
             if a == 'soft' and s.parent_of[i] < 0 and core: s.parent_of[i] = min(core, key=lambda k: np.linalg.norm(s.pos[k] - s.pos[i]))
+        s._attach_loose()
+
+    def _attach_loose(s):
+        """skirt, cape and hair bones that hang from the armature instead of the body belong to the nearest body part; without one they would turn with the head"""
+        body = {'pelvis', 'spine', 'neck', 'head', 'clavicle', 'thigh', 'calf', 'foot', 'upper_arm', 'forearm', 'hand'}; n = len(s.name); main = [i for i in range(n) if s.meaning[i][0] in body]; holds = set(); s.attached = []
+        for i in main:
+            while i >= 0 and i not in holds: holds.add(i); i = s.parent_of[i]
+        for i in range(n):
+            a, p = s.meaning[i][0], s.parent_of[i]
+            if a not in ('cloth', 'hair') or i in holds or not main or p >= 0 and p not in holds: continue
+            q = p
+            while q >= 0 and q not in main: q = s.parent_of[q]
+            if q >= 0: continue
+            pick = [k for k in main if s.meaning[k][0] in (('head', 'neck') if a == 'hair' else ('pelvis', 'spine', 'neck', 'head', 'clavicle'))]
+            if pick: s.parent_of[i] = min(pick, key=lambda k: np.linalg.norm(s.pos[k] - s.pos[i])); s.attached.append((s.name[i], s.name[s.parent_of[i]]))
 
     def _parts(s, W, log):
         s.parts = []; j = s.j
@@ -286,7 +318,7 @@ class Source:
             if 'mesh' not in nd: continue
             for p in j['meshes'][nd['mesh']]['primitives']:
                 at = p['attributes']
-                if p.get('mode', 4) != 4 or 'POSITION' not in at or 'indices' not in p: continue
+                if p.get('mode', 4) not in (4, 5, 6) or 'POSITION' not in at: log(f'{nd.get("name", "?")}: a mesh without triangles was left out'); continue
                 P = s._acc(at['POSITION']).astype('f8'); n = len(P); B = np.zeros((n, len(s.ix)), 'f4')
                 if 'skin' in nd and 'JOINTS_0' in at:
                     sk = j['skins'][nd['skin']]; I = s._acc(sk['inverseBindMatrices']).reshape(-1, 4, 4).transpose(0, 2, 1).astype('f8') if 'inverseBindMatrices' in sk else np.tile(np.eye(4), (len(sk['joints']), 1, 1))
@@ -308,15 +340,44 @@ class Source:
                     _, near = cKDTree(P[~empty]).query(P[empty]); B[empty] = B[~empty][near]; log(f'{empty.sum()} vertices without bone weights follow their neighbours')
                 mt = j['materials'][p['material']] if 'material' in p else {}; tx = mt.get('pbrMetallicRoughness', {}).get('baseColorTexture', mt.get('emissiveTexture'))
                 gb = lambda t: s.j['textures'][t['index']].get('source', next((e.get('source') for e in s.j['textures'][t['index']].get('extensions', {}).values()), None)) if t else None
-                F = s._acc(p['indices']).reshape(-1, 3).astype(int); UV = s._acc(at['TEXCOORD_0']).astype('f8') if 'TEXCOORD_0' in at else np.zeros((n, 2))
-                s.parts.append(dict(mesh=ni, name=mt.get('name', nd.get('name', '?')), words=s._part_words(mt, nd, gb(tx)), P=P, N=N0, UV=UV, F=F, B=B, image=gb(tx), normal_map=gb(mt.get('normalTexture')), glows=gb(mt.get('emissiveTexture')) not in (None, gb(tx)), double_sided=bool(mt.get('doubleSided')), blended=mt.get('alphaMode', 'OPAQUE') != 'OPAQUE', tint=mt.get('pbrMetallicRoughness', {}).get('baseColorFactor', [1, 1, 1, 1])[:3]))
+                F = _triangles(s._acc(p['indices']).ravel().astype(int) if 'indices' in p else np.arange(n), p.get('mode', 4)); UV = s._texture_place(at, tx, n)
+                s.parts.append(dict(mesh=ni, name=mt.get('name', nd.get('name', '?')), words=s._part_words(mt, nd, gb(tx)), P=P, N=N0, UV=UV, F=F, B=B, image=gb(tx), normal_map=gb(mt.get('normalTexture')), glows=gb(mt.get('emissiveTexture')) not in (None, gb(tx)), double_sided=bool(mt.get('doubleSided')), blended=mt.get('alphaMode', 'OPAQUE') != 'OPAQUE', tint=s._tint(mt)))
         s._inside_out(log)
         # identical mesh copies (usually outline shells) are drawn once
-        found = {}
-        for b in s.parts: found.setdefault((len(b['P']), len(b['F']), *np.round(b['P'].mean(0), 3)), []).append(b)
-        kept = [max(g, key=lambda b: (b['normal_map'] is not None, b['image'] is not None)) for g in found.values()]
+        found = []; size = max((np.ptp(b['P'], axis=0).max() for b in s.parts), default=1); body = [i for i, (a, _) in enumerate(s.meaning) if a in CORE_BONES]; size = min(size, 2 * np.ptp(s.pos[body], axis=0).max()) if len(body) > 3 else size   # a ground or sky in the file says nothing about the model
+        def copy(a, b): return len(a['P']) == len(b['P']) and len(a['F']) == len(b['F']) and np.abs(a['P'].mean(0) - b['P'].mean(0)).max() < 1e-3 * size and np.abs(np.sort(a['P'], 0) - np.sort(b['P'], 0)).max() < 6e-3 * size
+        for b in s.parts:
+            g = next((g for g in found if copy(g[0], b)), None); found.append([b]) if g is None else g.append(b)
+        kept = [max(g, key=lambda b: (b['normal_map'] is not None, b['image'] is not None)) for g in found]
         if len(kept) < len(s.parts): log(f'{len(s.parts) - len(kept)} duplicate meshes (outline shells) skipped')
         s.parts = kept
+
+    def _tint(s, mt):
+        """the color that is laid over the base picture; white when the file leaves it out. None for a picture that glows, which has no base color"""
+        p = mt.get('pbrMetallicRoughness', {})
+        return [] if not mt or 'baseColorTexture' not in p and 'emissiveTexture' in mt or 'KHR_materials_pbrSpecularGlossiness' in mt.get('extensions', {}) else list(p.get('baseColorFactor', [1, 1, 1])[:3])
+
+    def _texture_place(s, at, tx, n):
+        """texture coordinates: the set the material asks for, moved and scaled when it uses a part of a larger picture"""
+        x = (tx or {}).get('extensions', {}).get('KHR_texture_transform', {}); k = f"TEXCOORD_{x.get('texCoord', (tx or {}).get('texCoord', 0))}"; k = k if k in at else 'TEXCOORD_0'
+        if k not in at: return np.zeros((n, 2))
+        UV = s._acc(at[k], True).astype('f8'); (a, b), (c, d), r = x.get('scale', (1, 1)), x.get('offset', (0, 0)), x.get('rotation', 0); u, v = UV[:, 0] * a, UV[:, 1] * b; return np.c_[np.cos(r) * u + np.sin(r) * v + c, np.cos(r) * v - np.sin(r) * u + d] if x else UV
+
+    def _plain_colors(s, log):
+        """materials with only a color get a small picture of it, and a color laid over a texture is painted into it"""
+        linear = lambda x: np.where(x <= .04045, x / 12.92, ((x + .055) / 1.055) ** 2.4); shown = lambda x: np.where(x <= .0031308, x * 12.92, 1.055 * np.maximum(x, 1e-9) ** (1 / 2.4) - .055); made = {}; plain = []; shells = []; solid = [b['P'] for b in s.parts if b['image'] is not None]; near = cKDTree(np.concatenate(solid)) if solid else None; tall = np.ptp(s.pos[:, 1]) if len(s.pos) else 1
+        for b in s.parts:
+            if not b['tint']: continue
+            c = np.clip(A(b['tint'], float), 0, 1); i = b['image']; key = (i, *np.round(c, 3))
+            if i is None and not b['blended'] and (re.search('outline|contour', b['name'], re.I) or c.max() < .05 and near is not None and np.mean(near.query(b['P'][::max(1, len(b['P']) // 4000)])[0] < .006 * tall) > .9): b['shell'] = True; shells.append(b['name'])
+            if i is None and not b['blended']: new = lambda: Image.new('RGB', (64, 64), tuple(int(x) for x in (shown(c) * 255).round())); plain.append(b['name'])
+            elif i is not None and s.image[i] is not None and np.abs(c - 1).max() > .02: new = lambda: Image.fromarray((shown(linear(np.asarray(s.image[i]) / 255) * c) * 255).round().astype('u1'))
+            else: continue
+            if key not in made: s.image.append(new()); made[key] = len(s.image) - 1; s.alpha.update({made[key]: s.alpha[i]} if i in s.alpha else {})
+            b['image'] = made[key]
+        if shells: log('Black outline shells switched off; choose another kind for them if they are clothes: ' + ', '.join(dict.fromkeys(shells)))
+        plain = [n for n in plain if n not in shells]
+        if plain: log('Parts with a plain color instead of a texture: ' + ', '.join(dict.fromkeys(plain)))
 
     def _inside_out(s, log):
         """some exporters turn every triangle and normal of a mesh inwards; the game would then draw only the dark inside"""

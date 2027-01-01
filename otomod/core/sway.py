@@ -61,7 +61,7 @@ def hair_motion(R, chains, Q, F, eye, k, strength, leaving=None):
     """(share 0..1, weights): hair close to the skull stays with the head, free hair follows the character's own hair bones"""
     c = [h for h in chains if h['root'] == 'head' and not _long(h, k)] or [h for h in chains if h['root'] == 'head']   # long back hair is draped later as a whole
     if not c or strength <= 0 or not len(Q): return None
-    skull = A([0, eye[1] + .045 * k, eye[2] - .085 * k]); r = np.linalg.norm((Q - skull) / A([.098, .118, .112]) / k, axis=1); free = sm(1.12, 2.0, r) * (1 - sm(skull[1] - .02 * k, skull[1] + .09 * k, Q[:, 1]))
+    kf = HEAD_SIZE[R.body_type]; skull = A([0, eye[1] + .045 * kf, eye[2] - .085 * kf]); r = np.linalg.norm((Q - skull) / A([.098, .118, .112]) / kf, axis=1); free = sm(1.12, 2.0, r) * (1 - sm(skull[1] - .02 * kf, skull[1] + .09 * kf, Q[:, 1]))
     if leaving is not None: free = np.maximum(free, leaving * sm(1.0, 1.35, r))
     W, d = _spread(R, c, Q, .075 * k, .9 * k); low = min(h['centre'][:, 1].min() for h in c); under = np.clip(low - .10 * k - Q[:, 1], 0, None)
     # locks far beside a chain, such as long back hair behind front curls, would swing on a lever: they stay with the head or the back

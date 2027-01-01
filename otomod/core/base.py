@@ -85,36 +85,39 @@ def push_out(P, F, u, S, distance, it=4, joint_between=.03, transition=.005):
 
 def nearest_weights(Q, P, D, k=12, eps=.006):
     """weights from the nearest vertices"""
-    d, i = cKDTree(P).query(Q, k=min(k, len(P)))
-    w = 1 / (d + eps) ** 2; w /= w.sum(1, keepdims=True); return np.einsum('ij,ijk->ik', w, D[i])
+    k = min(k, len(P)); d, i = (x.reshape(len(Q), k) for x in cKDTree(P).query(Q, k=k)); w = 1 / (d + eps) ** 2; w /= w.sum(1, keepdims=True); o = np.empty((len(Q), D.shape[1]), np.result_type(w, D))
+    for a in range(0, len(Q), 4000): o[a:a + 4000] = np.einsum('ij,ijk->ik', w[a:a + 4000], D[i[a:a + 4000]])   # in blocks: a detailed model would need several GB at once
+    return o
 
 
-def soften_to_four(D):
-    """keep 4 bones without jumps: subtract the fifth weight from all"""
+def soften_to_four(D, band=.5):
+    """keep 4 bones without jumps: weights close to the fifth one fade out, clearly larger ones stay as they are"""
     if D.shape[1] < 5: return D
-    q = np.partition(D, -5, axis=1)[:, -5][:, None]; E = np.clip(D - q, 0, None); s = E.sum(1, keepdims=True)
+    q = np.partition(D, -5, axis=1)[:, -5][:, None]; E = np.where(D > q, D * np.clip((D - q) / np.maximum(band * q, 1e-9), 0, 1), 0); s = E.sum(1, keepdims=True)
     return np.where(s > 1e-3, E / np.maximum(s, 1e-9), D)
 
 
 def top_four(D):
     D = np.pad(D, ((0, 0), (0, max(0, 4 - D.shape[1]))))
-    i = np.argsort(-D, 1)[:, :4]; w = np.take_along_axis(D, i, 1); w[w < .012] = 0; w /= w.sum(1, keepdims=True); i[w == 0] = 0
+    i = np.argsort(-D, 1)[:, :4]; w = np.take_along_axis(D, i, 1); w[w < .012] = 0; w /= np.maximum(w.sum(1, keepdims=True), 1e-9); i[w == 0] = 0
     return i, w
+
+
+def corner_sum(P, F, key):
+    """face normals added up at every number in key, weighted by the angle of the corner"""
+    a = P[F]; fu = unit(np.cross(a[:, 1] - a[:, 0], a[:, 2] - a[:, 0])); X = np.zeros((key.max() + 1, 3))
+    for j in range(3): u, v = a[:, (j + 1) % 3] - a[:, j], a[:, (j + 2) % 3] - a[:, j]; np.add.at(X, key[F[:, j]], fu * np.arctan2(np.linalg.norm(np.cross(u, v), axis=1), (u * v).sum(1))[:, None])
+    return X
 
 
 def normals_and_outline(P, F, N0):
     """shading normals (source hard edges kept) and outline normals (merged by position)"""
-    a = P[F]; fu = unit(np.cross(a[:, 1] - a[:, 0], a[:, 2] - a[:, 0])); w = weld(P)
-    def acc(key):
-        X = np.zeros((key.max() + 1, 3))
-        for j in range(3):
-            u, v = a[:, (j + 1) % 3] - a[:, j], a[:, (j + 2) % 3] - a[:, j]
-            c = (u * v).sum(1) / np.maximum(np.linalg.norm(u, axis=1) * np.linalg.norm(v, axis=1), 1e-12)
-            np.add.at(X, key[F[:, j]], fu * np.arccos(np.clip(c, -1, 1))[:, None])
-        L = np.linalg.norm(X, axis=1); return unit(X)[key], L[key]
-    n = unit(N0); o, Lo = acc(w); bad = np.linalg.norm(n, axis=1) < .5; n[bad] = o[bad]
+    w = weld(P); X = corner_sum(P, F, w); n = unit(N0); o, Lo = unit(X)[w], np.linalg.norm(X, axis=1)[w]; bad = np.linalg.norm(n, axis=1) < .5; n[bad] = o[bad]
     m = np.linalg.norm(n, axis=1) < .5; n[m] = [0, 1, 0]
     bad = Lo < 1e-3; o[bad] = n[bad]; op = (o * n).sum(1) < .1; o[op] = n[op]; return n, o
+
+
+HEAD_SIZE = {'Small female': 1.03, 'Medium female': 1., 'Tall female': .96, 'Medium male': .95, 'Tall male': .89}   # head width of the original characters compared with a medium female; heads do not grow with the height
 
 
 def arc_rotation(a, b):

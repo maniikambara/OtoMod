@@ -23,8 +23,28 @@ def sample(a, uv):
 def point_colors(img, uv): return sample(read_image(img) if isinstance(img, str) else np.asarray(img), uv)[:, :3].astype(int)
 
 
-def looks_like_skin(c):
-    c = c.astype(int); r, g, b = c[..., 0], c[..., 1], c[..., 2]; return (r > 140) & (r - g > 8) & (g - b > -4) & (r - b > 18) & (r - b < 105) & (g > .62 * r)
+DARK = [False]   # set by find_dark_skin() when the model has dark skin; brown leather would pass the same test, so it stays off for everyone else
+
+
+def looks_like_skin(c, model=False):
+    """model: the color comes from the source model, which may have dark skin"""
+    c = c.astype(int); r, g, b = c[..., 0], c[..., 1], c[..., 2]; light = (r > 140) & (r - g > 8) & (g - b > -4) & (r - b > 18) & (r - b < 105) & (g > .62 * r)
+    return light | (r > 60) & (r <= 175) & (g > .52 * r) & (g < .82 * r) & (b > .34 * r) & (b < .95 * g) if model and DARK[0] else light
+
+
+def find_dark_skin(S, kind, log=print, places=('body', 'face')):
+    """does the model have dark skin? The fingers and the face decide, because they are bare on nearly every model"""
+    DARK[0] = False; c = []; bare = A([a == 'hand' or a[:-1] in ('thumb', 'index', 'middle', 'ring', 'pinky') for a, _ in S.meaning])
+    for b, j in zip(S.parts, kind):
+        if b['image'] is None or not len(b['F']) or j not in ('body', 'face'): continue
+        q = sample(np.asarray(S.image[b['image']]), b['UV'][b['F']].mean(1)).astype(int)[:, :3]; c.append((j, q if j == 'face' else q[b['B'][b['F']][:, :, bare].sum(2).mean(1) > .5]))
+    found = []
+    for j in places:
+        q = [x for k, x in c if k == j and len(x)]
+        if q and len(q := np.concatenate(q)) > 60: DARK[0] = False; light = looks_like_skin(q).mean(); DARK[0] = True; found.append(looks_like_skin(q, True).mean() > .5 and light < .15)
+    DARK[0] = len(found) == len(places) and all(found)   # dark gloves alone are not skin
+    if DARK[0]: log('The model has dark skin')
+    return DARK[0]
 
 
 # ---------- DDS files
@@ -56,6 +76,19 @@ def _dds_header(h, w, mip, srgb):
     return b'DDS ' + struct.pack('<7I', 124, 0xA1007, h, w, ((w + 3) // 4) * ((h + 3) // 4) * 16, 1, mip) + bytes(44) + struct.pack('<2I4s5I', 32, 4, b'DX10', 0, 0, 0, 0, 0) + struct.pack('<5I', 0x401008, 0, 0, 0, 0) + struct.pack('<5I', 99 if srgb else 98, 3, 0, 1, 0)
 
 
+def half_light(m):
+    """half-size picture; colors are averaged as light, the way the graphics card reads them, so fine bright detail does not darken with distance"""
+    h, w = max(1, m.shape[0] // 2), max(1, m.shape[1] // 2); q = m / 255; q[..., :3] = np.where(q[..., :3] <= .04045, q[..., :3] / 12.92, ((q[..., :3] + .055) / 1.055) ** 2.4); q = cv2.resize(q, (w, h), interpolation=cv2.INTER_AREA).reshape(h, w, 4)
+    q[..., :3] = np.where(q[..., :3] <= .0031308, q[..., :3] * 12.92, 1.055 * np.maximum(q[..., :3], 1e-9) ** (1 / 2.4) - .055); return (q * 255).astype('f4')
+
+
+def half_material(m):
+    """half-size LightMap; its alpha is the number of a material, and the average of two numbers is a third material. The most common one of four texels wins"""
+    h, w = m.shape[0] // 2, m.shape[1] // 2
+    if min(h, w) < 1: h, w = max(1, h), max(1, w); return cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST).reshape(h, w, 4)
+    q = m[:h * 2, :w * 2].reshape(h, 2, w, 2, 4).transpose(0, 2, 1, 3, 4).reshape(h, w, 4, 4); r = REGION(q[..., 3]); win = np.take_along_axis(r, (r[..., None] == r[..., None, :]).sum(-1).argmax(-1)[..., None], -1); s = (r == win)[..., None]; return ((q * s).sum(2) / s.sum(2)).astype('f4')
+
+
 def save_dds(path, rgb, alpha, srgb=True):
     """save BC7 with a full mip chain; every file is read back and compared. Shortest side at least 1088, longest 2048."""
     a = np.dstack([rgb, np.broadcast_to(np.asarray(alpha, 'f4'), rgb.shape[:2])]); f = lambda n: 2048 if n > 1088 else 1088; H, W = f(a.shape[0]), f(a.shape[1])
@@ -64,7 +97,7 @@ def save_dds(path, rgb, alpha, srgb=True):
     while True:
         lv.append(m.round().astype('u1'))
         if max(m.shape[:2]) == 1: break
-        h, w = max(1, m.shape[0] // 2), max(1, m.shape[1] // 2); m = cv2.resize(m, (w, h), interpolation=cv2.INTER_AREA).reshape(h, w, 4)
+        m = half_light(m) if srgb else half_material(m)
     open(path, 'wb').write(_dds_header(H, W, len(lv), srgb) + b''.join(_bc7(l) for l in lv)); b = np.array(Image.open(path).convert('RGBA')).astype(int); e = np.abs(b - lv[0]).mean((0, 1)).max()
     if e > 6: raise ModError(f'File {os.path.basename(path)} was damaged while encoding (error {e:.1f}).')
     return lv[0]
@@ -84,12 +117,36 @@ def enlarge(a, log=print):
 
 
 # ---------- rasterising into UV space
+def _draw(T, V, buf, msk, most):
+    """the loop of raster(), compiled when numba is installed"""
+    size = len(buf); n = V.shape[2]
+    for q in range(len(T)):
+        t, v = T[q], V[q]; x0, x1 = np.floor(min(t[0, 0], t[1, 0], t[2, 0])), np.ceil(max(t[0, 0], t[1, 0], t[2, 0])); y0, y1 = np.floor(min(t[0, 1], t[1, 1], t[2, 1])), np.ceil(max(t[0, 1], t[1, 1], t[2, 1]))
+        if x1 - x0 > size * 4 or y1 - y0 > size * 4: continue
+        d = (t[1, 1] - t[2, 1]) * (t[0, 0] - t[2, 0]) + (t[2, 0] - t[1, 0]) * (t[0, 1] - t[2, 1])
+        if abs(d) < 1e-9: continue
+        for y in range(int(max(y0, 0)), int(min(y1, size - 1)) + 1):
+            for x in range(int(max(x0, 0)), int(min(x1, size - 1)) + 1):
+                a = ((t[1, 1] - t[2, 1]) * (x - t[2, 0]) + (t[2, 0] - t[1, 0]) * (y - t[2, 1])) / d; b = ((t[2, 1] - t[0, 1]) * (x - t[2, 0]) + (t[0, 0] - t[2, 0]) * (y - t[2, 1])) / d; c = 1 - a - b
+                if not (a > -.02 and b > -.02 and c > -.02): continue
+                for k in range(n):
+                    z = a * v[0, k] + b * v[1, k] + c * v[2, k]; buf[y, x, k] = max(buf[y, x, k], z) if most and msk[y, x] else z
+                msk[y, x] = True
+
+
+try: from numba import njit; _draw = njit(cache=True)(_draw)
+except ImportError: _draw = None
+
+
 def raster(UV, F, size, attr, mode='over', buf=None, msk=None):
     """draw vertex attributes into UV space; mode 'max' keeps the largest value where texels are shared"""
     n = attr.shape[1]; buf = np.zeros((size, size, n), 'f4') if buf is None else buf; msk = np.zeros((size, size), bool) if msk is None else msk; u = UV[F]; u = u - np.floor(u.mean(1, keepdims=True)); T = (u * size - .5).astype('f4'); V = attr[F].astype('f4')
+    lo, hi = np.floor(u.min(1) + 1e-4).astype(int), np.ceil(u.max(1) - 1e-4).astype(int) - 1; over = np.where(((lo < 0) | (hi > 0)).any(1) & (np.ptp(u, axis=1).max(1) < 4))[0]; more = [(k, x, y) for k in over for x in range(lo[k, 0], hi[k, 0] + 1) for y in range(lo[k, 1], hi[k, 1] + 1) if x or y]   # a triangle across the edge of a repeating picture continues on the other side
+    if more: k, x, y = A(more).T; T = np.concatenate([T, T[k] - (np.c_[x, y][:, None] * size).astype('f4')]); V = np.concatenate([V, V[k]])
+    if _draw is not None and len(T): _draw(T, V, buf, msk, mode == 'max'); return buf, msk
     for t, v in zip(T, V):
         x0, y0 = np.floor(t.min(0)).astype(int); x1, y1 = np.ceil(t.max(0)).astype(int)
-        if x1 - x0 > size * .6 or y1 - y0 > size * .6: continue
+        if x1 - x0 > size * 4 or y1 - y0 > size * 4: continue
         x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, size - 1), min(y1, size - 1)
         if x1 < x0 or y1 < y0: continue
         d = (t[1, 1] - t[2, 1]) * (t[0, 0] - t[2, 0]) + (t[2, 0] - t[1, 0]) * (t[0, 1] - t[2, 1])
@@ -173,7 +230,9 @@ def material_table(R, assembly, log=print):
 
 def _face_skin(a):
     h, w = a.shape[:2]; q = a[int(.30 * h):int(.50 * h), int(.30 * w):int(.70 * w), :3].reshape(-1, 3); m = looks_like_skin(q) & (q[:, 0] > 200)
-    return np.median(q[m], 0).astype(float) if m.sum() > 200 else None
+    if m.sum() > 200: return np.median(q[m], 0).astype(float)
+    q = q.astype(float); u, i = np.unique((q // 8).astype(int), axis=0, return_inverse=True); i = i.ravel(); c = np.median(q[i == np.bincount(i).argmax()], 0); near = np.abs(q - c).max(1) < 14   # dark or grayish skin: the color that covers most of the cheeks
+    return np.median(q[near], 0) if near.mean() > .35 and c.mean() > 70 else None
 
 
 def original_skin(C):
@@ -203,7 +262,7 @@ def source_skin_color(S, kind):
     limb_bones = A([a.replace('helper_', '') in ('hand', 'upper_arm', 'forearm', 'thigh', 'calf') or a[:-1] in ('thumb', 'index', 'middle', 'ring', 'pinky') for a, _ in S.meaning]); c, limbs = [], []
     for b, j in zip(S.parts, kind):
         if j != 'body' or b['image'] is None or not len(b['F']): continue
-        q = sample(np.asarray(S.image[b['image']]), b['UV'][b['F']].mean(1)).astype(int); c.append(q[looks_like_skin(q) & (q[:, 0] > 170)]); q = q[b['B'][b['F']][:, :, limb_bones].sum(2).mean(1) > .5]; limbs.append(q)
+        q = sample(np.asarray(S.image[b['image']]), b['UV'][b['F']].mean(1)).astype(int); c.append(q[looks_like_skin(q, True) & (q[:, 0] > (70 if DARK[0] else 170))]); q = q[b['B'][b['F']][:, :, limb_bones].sum(2).mean(1) > .5]; limbs.append(q)
     c = np.concatenate(c) if c else np.zeros((0, 3), int)
     c = _most_common(c) if len(c) >= 40 else np.zeros((0, 3))
     # reddish skin half fails the standard test: use the warm color if it covers clearly more of the arms and legs
@@ -260,6 +319,7 @@ def bake(O, choose, score, size=1024, blur=2.0):
     for o in O:
         if choose(o): buf, msk = raster(o['UV'], o['F'][:o.get('front')], size, np.asarray(score(o), 'f4').reshape(-1, 1), 'max', buf, msk)
     if buf is None: return None, None
+    if not msk.any(): return np.ones((Z, Z), 'f4'), np.zeros((Z, Z), bool)   # a part with a single color has no place in the picture
     a = fill_outside(buf[..., 0], msk); return cv2.resize(G(a, blur) if blur else a, (Z, Z), interpolation=cv2.INTER_LINEAR), cv2.resize(msk.astype('u1'), (Z, Z), interpolation=cv2.INTER_NEAREST) > 0
 
 
@@ -317,6 +377,11 @@ def _skin_share(S, O, ks):
     return o
 
 
+def _outside_sheet(u):
+    """triangles over several repeats of the picture, which raster() does not draw completely"""
+    return bool((np.ptp(u, axis=1).max(1) >= 4).any())
+
+
 def part_textures(S, O, tex, materials, tint, settings, log):
     """one model image -> Genshin-style Diffuse and LightMap"""
     i = int(tex[1:]); rb = tex[0] == 'H'; a = enlarge(np.asarray(S.image[i]), log).astype('f4'); nm = next((b['normal_map'] for b in S.parts if b['image'] == i and b['normal_map'] is not None), None); ao, M = bake(O, lambda o: o['tex'] == tex, lambda o: o['ao'] * (.6 + .4 * np.clip(o['n'][:, 1] * .5 + .75, 0, 1)))
@@ -328,7 +393,7 @@ def part_textures(S, O, tex, materials, tint, settings, log):
     c = a * (1 + dt * .35); f = ck[..., None] * settings['folds']; c = np.where(f < 0, c * (1 + f * 1.5 * (1 - A([.55, .56, .74], 'f4'))), c + (255 - c) * f * .45); k = np.clip(1 - ao, 0, 1)[..., None] * settings['shadow']; c = c * (1 - k * (1 - A([.64, .62, .78], 'f4'))); mu = luminance(c)[..., None]; c = mu + (c - mu) * settings['saturation']
     if rb and settings['hair_shine'] > 0:   # the ring of shine typical of Genshin hair
         hr = lambda o: o['tex'] == tex; r, _ = bake(O, hr, lambda o: np.linalg.norm(o['P'] - A(settings['head_center']), axis=1), 1024, 0); y, _ = bake(O, hr, lambda o: np.clip(o['P'][:, 1], .5, None), 1024, 0); n, _ = bake(O, hr, lambda o: np.clip(o['n'][:, 1] * .5 + .5, 0, 1), 1024, 1); rs = np.random.RandomState(5); z = np.convolve(rs.randn(Z + 40), np.hanning(21) / 4, 'same')[20:-20][None]; y = y - settings['shine_height'] + z * .0022
-        q = SM(-.013, -.003, y) * (1 - SM(.003, .013, y)) * SM(.42, .62, n) * (1 - SM(.135, .160, r / settings['scale'])); md = np.median(c[M], 0); kc = np.minimum(md * .45 + A([120, 122, 142.]), 235); c = c + (kc - c) * (G(q, 1.6) * settings['hair_shine'])[..., None]
+        q = SM(-.013, -.003, y) * (1 - SM(.003, .013, y)) * SM(.42, .62, n) * (1 - SM(.135, .160, r / settings['head_scale'])); md = np.median(c[M] if M.any() else c.reshape(-1, 3), 0); kc = np.minimum(md * .45 + A([120, 122, 142.]), 235); c = c + (kc - c) * (G(q, 1.6) * settings['hair_shine'])[..., None]
     c = compress_highlights(np.clip(c, 0, 255), 205 if rb else 212, settings['bloom'])
     if kl.any():   # body skin is matched to the face; broad painted shadows are removed, fine lines stay
         w = kl.astype('f4')[..., None]; kc = lambda q: cv2.resize(G(cv2.resize(q, (512, 512), interpolation=cv2.INTER_AREA), 7), (Z, Z)); base = kc(a * w) / np.maximum(kc(np.repeat(w, 3, 2)), 1e-3); rt = 1 + (np.clip(a / np.maximum(base, 1), .70, 1.06) - 1) * .45; rn = np.clip((base / A(ks, 'f4')) / np.maximum(luminance(base / A(ks, 'f4'))[..., None], .1), .92, 1.06); rn = 1 + (rn - 1) * .25 * (1 - G(gl, 6)[..., None]); q = np.clip(1 - ao, 0, 1)[..., None]; skin_share = A(kt, 'f4') * rt * rn * (1 - q * .30 * (1 - A([.92, .74, .72], 'f4'))); c = c * (1 - kw) + np.clip(skin_share, 0, 255) * kw
@@ -343,6 +408,10 @@ def part_textures(S, O, tex, materials, tint, settings, log):
         hsv = cv2.cvtColor((np.clip(a, 0, 255) / 255).astype('f4'), cv2.COLOR_RGB2HSV); em = (hsv[..., 0] > 32) & (hsv[..., 0] < 52) & (hsv[..., 1] > .55) & (hsv[..., 2] > .45) & ~kl if settings['metal'] else np.zeros((Z, Z), bool); em = cv2.morphologyEx(em.astype('u1'), cv2.MORPH_OPEN, np.ones((5, 5), 'u1')) > 0; area = em[M].mean()
         if area > .10: log(f'{tex}: gold color covers {area * 100:.0f}%, too much to be metal, so it is treated as cloth'); em[:] = False
         lm[em] = materials['metal']['lm']; lm[em, 1] = 128 * np.maximum(lp[em], .7); lm[em, 2] = np.minimum(lm[em, 2], 90); lm[kl] = materials['skin']['lm']; log(f'{tex}: skin {kl[M].mean() * 100:.0f}%, gold {em[M].mean() * 100:.0f}% of used texels')
+    wide = any(_outside_sheet(o['UV'][o['F']]) for o in O if o['tex'] == tex and len(o['F']))
+    if M.any() and not wide:   # the empty space between the pieces of the picture takes the color beside it, or smaller mip levels mix the background into the edges
+        u = np.concatenate([o['UV'][o['F']] for o in O if o['tex'] == tex and len(o['F'])]); u = u - np.floor(u.mean(1, keepdims=True)); e, g = u[:, 1] - u[:, 0], u[:, 2] - u[:, 0]; small = np.abs(e[:, 0] * g[:, 1] - e[:, 1] * g[:, 0]) * Z * Z < 2; dots = np.zeros((Z, Z), 'u1'); cv2.polylines(dots, list(np.round(u[small] * Z - .5).astype(np.int32)), True, 1)   # triangles that take one color from one point of the picture
+        keep = (cv2.dilate(M.astype('u1'), np.ones((5, 5), 'u1')) | cv2.dilate(dots, np.ones((11, 11), 'u1'))) > 0; i = distance_transform_edt(~keep, return_distances=False, return_indices=True); c, lm = c[i[0], i[1]], lm[i[0], i[1]]
     return np.clip(c, 0, 255), kd['alpha'], lm, M
 
 
@@ -481,7 +550,7 @@ def _tint_face(t, target, log):
     if target is not None and base is not None and sum(target) - base.sum() > 75: return _untan_face(t, base, A(target, 'f4'), log)
     if target is None or base is None or np.abs(A(target, float) - base).max() < 4: return t
     V, U = np.mgrid[0:Z, 0:Z].astype('f4') / Z; lum = luminance(t); warm = t[..., 0] / np.maximum(t[..., 2], 1); rb = base[0] / base[2] - 1
-    swatch = ((V < .185) & (U < .14)) | ((V < .135) & (U > .57)); colored = SM(12, 19, np.ptp(t, axis=-1)); w = colored * SM(1 + .25 * rb, 1 + .6 * rb, warm) * SM(.30, .48, lum / luminance(base)) * ~(swatch & (np.abs(t / np.maximum(lum, 1)[..., None] - base / luminance(base)).max(-1) > .12))
+    swatch = ((V < .185) & (U < .14)) | ((V < .135) & (U > .57)); colored = SM(12, 19, np.ptp(t, axis=-1)); near = SM(.16, .07, np.abs(t / np.maximum(lum, 1)[..., None] - base / luminance(base)).max(-1)) if rb < .08 else colored * SM(1 + .25 * rb, 1 + .6 * rb, warm); w = near * SM(.30, .48, lum / luminance(base)) * ~(swatch & (np.abs(t / np.maximum(lum, 1)[..., None] - base / luminance(base)).max(-1) > .12))
     log(f'Face skin shifted from {base.astype(int).tolist()} to {A(target).astype(int).tolist()}'); c = np.clip(t * (1 + (A(target, 'f4') / base - 1) * G(w, 1)[..., None]), 0, 255)
     if np.abs(A(target, float) - base).sum() > 60:   # a large shift makes leftover shading look like stains: broad skin gets one even tone, drawn lines stay
         tone = SM(.40, .22, np.abs(t / np.maximum(lum, 1)[..., None] - base / luminance(base)).max(-1)) * SM(.55, .70, lum / luminance(base)) * colored * ~swatch; floor = np.where((U < .24) & (V > .70), .80, .95); even = A(target, 'f4') * np.clip(lum / luminance(base), floor, 1.02)[..., None]; k = G(tone, 1)[..., None] * (t.min(-1) < 250)[..., None]; c = c * (1 - k) + even * k
@@ -524,7 +593,7 @@ def face_texture(S, C, assembly, settings, log):
     if not candidates or settings['makeup'] <= 0: log("The model's makeup is not transferred (its face texture layout was not recognised)." if not candidates else 'Face makeup is turned off.'); return np.clip(t, 0, 255), alpha
     _, s, es = max(candidates, key=lambda x: x[0]); k = (es[1][0] - es[0][0]) / (et[1][0] - et[0][0]); us, ut = (es[0][0] + es[1][0]) / 2, (et[0][0] + et[1][0]) / 2; vs, vt = (es[0][1] + es[1][1]) / 2, (et[0][1] + et[1][1]) / 2
     V, U = np.mgrid[0:Z, 0:Z].astype('f4') / Z; mx, my = us + (U - ut) * k, vs + (V - vt) * k; w = cv2.remap(s, mx.astype('f4') * Z, my.astype('f4') * Z, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-    skin_share = looks_like_skin(np.clip(w, 0, 255)) & (w[..., 0] > 150); lb = 60; g = skin_share.astype('f4'); ds = G(w * g[..., None], lb) / np.maximum(G(g, lb), 1e-3)[..., None]; r = np.clip(w / np.maximum(ds, 1), 0, 1.15)
+    skin_share = looks_like_skin(np.clip(w, 0, 255), True) & (w[..., 0] > (70 if DARK[0] else 150)); lb = 60; g = skin_share.astype('f4'); ds = G(w * g[..., None], lb) / np.maximum(G(g, lb), 1e-3)[..., None]; r = np.clip(w / np.maximum(ds, 1), 0, 1.15)
     lm = 1 - np.clip(luminance(r), 0, 1); mr = np.clip((r[..., 0] - r[..., 1] - .05) / .16, 0, 1); jr = np.minimum(*[np.hypot((U - e[0]) / (e[2] * .95), (V - e[1]) / (e[3] * 1.35)) for e in et]); wm = np.hypot((U - ut) / .40, (V - vt - .02) / .34) < 1; sk = skin_share | (mr > .3)
     makeup = np.clip(mr * 1.3, 0, 1) * SM(1.45, .75, jr) * sk * (jr > .45) * settings['makeup']; marks = SM(.30, .55, lm) * (V > vt + .085) * (np.abs(U - ut) < .16) * wm * (luminance(np.clip(w, 0, 255)) < 150) * (V < vt + .30) * min(settings['makeup'], 1)
     dk = luminance(np.clip(t, 0, 255)) < 120; makeup *= ~dk & ~((np.clip(t, 0, 255).min(-1) > 205) & (jr < .9)); c = t * (1 - G(makeup, 1.2)[..., None] * .8) + t * np.clip(r, .3, 1.05) * G(makeup, 1.2)[..., None] * .8; tw = G(marks, .7)[..., None]; c = c * (1 - tw) + np.clip(w, 0, 255) * tw; log(f'Eye makeup {float((makeup > .2).mean()) * 100:.1f}% and face marks {float((marks > .5).mean()) * 100:.2f}% transferred'); return np.clip(c, 0, 255), alpha

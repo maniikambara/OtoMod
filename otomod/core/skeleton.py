@@ -122,13 +122,17 @@ class Skeleton:
             for f in s.fingers[sd].values(): w += s._neighbour_bones(f[0], jr)
             s.v['hand', sd] = int(w.argmax()); b = [*jr, s.v['hand', sd]]
             s.v['forearm', sd] = s._main_bone((t > 1.15) & (t < 1.60) & (r < .07 * k), b); central = list(np.where(np.abs(s.c[:, 0]) < .05 * k)[0]); s.v['upper_arm', sd] = s._main_bone((t > .30) & (t < .80) & (r < .08 * k), [*b, s.v['forearm', sd], *central])   # a coat over the arm may belong to the chest
-            t, r = along(P, T, sd, True); s.v['calf', sd] = s._main_bone((t > 1.25) & (t < 1.75) & (r < .08 * k)); near = P[:, 0] * sg > -.005
+            off = lambda q: project_onto((s.c[q] * [sg, 1, 1])[None], T['shoulder'], T['elbow'])[1][0]; u = s.v['upper_arm', sd]
+            if u is not None and off(u) > .07 * k:   # an ornament behind the shoulder carries more points than the arm inside it
+                q = s._main_bone((t > .30) & (t < .80) & (r < .055 * k), [*b, s.v['forearm', sd], *central, u])
+                if q is not None and off(q) < .07 * k: s.v['upper_arm', sd] = q
+            t, r = along(P, T, sd, True); near = P[:, 0] * sg > -.005; s.v['calf', sd] = s._main_bone(near & (t > 1.25) & (t < 1.75) & (r < .08 * k))
             s.v['foot', sd] = s._main_bone(near & (P[:, 1] < T['leg'][1] * .6) & (r < .16 * k), [s.v['calf', sd]])
             j = s._main_bone(near & (P[:, 1] < T['leg'][1] * .55) & (P[:, 2] > T['fingers'][2] + .02 * k), [s.v['calf', sd], s.v['foot', sd]]); 
             if j is not None and s.c[j][1] < T['leg'][1] and s.c[j][0] * sg > 0 and s._neighbour_bones(s.v['foot', sd])[j] > 1 and s.m[j] > .05 * s.m[s.v['foot', sd]]:
                 if s.c[j][2] < s.c[s.v['foot', sd]][2]: s.v['foot', sd], j = j, s.v['foot', sd]
                 s.v['toe', sd] = j
-            w = s._neighbour_bones(s.v['calf', sd], [s.v['foot', sd]]); w[(s.c[:, 1] < T['knee'][1]) | (s.c[:, 0] * sg < 0)] = 0; q = s.D[(t > .55) & (t < .95) & (r < .10 * k)].sum(0); w = w * (q > .1 * q.max()); s.v['thigh', sd] = int(w.argmax())
+            w = s._neighbour_bones(s.v['calf', sd], [s.v['foot', sd]]); w[(s.c[:, 1] < T['knee'][1]) | (s.c[:, 1] > T['hip'][1] + .10 * k) | (s.c[:, 0] * sg < 0)] = 0; q = s.D[(t > .55) & (t < .95) & (r < .10 * k)].sum(0); w = w * (q > .1 * q.max()); s.v['thigh', sd] = int(w.argmax()) if w.max() > .5 else s._main_bone(near & (t > .30) & (t < .85) & (r < .08 * k), [*jr, s.v['calf', sd]])
         lim = [x for x in s.v.values()] + jr; tg = np.abs(P[:, 0]) < .09 * k; y = P[:, 1]; hy, by, ly, ky = T['hip'][1], T['shoulder'][1], T['neck'][1], T['head'][1]
         s.v['head', ''] = s._main_bone(y > ky + .10 * k, lim, .06 * k); lim.append(s.v['head', '']); core = tg & (np.abs(P[:, 2] - T['neck'][2]) < .125 * k)   # close to the body, so a scarf or backpack is not taken for the chest
         s.v['chest', ''] = s._main_bone(core & (y > by - .06 * k) & (y < by + .01 * k), lim, .03 * k); low = list(np.where((s.c[:, 1] < by) | (s.c[:, 1] > ky + .04 * k))[0]); s.v['neck', ''] = s._main_bone(tg & (y > (by + ly) / 2 + .012 * k) & (y < (ly + ky) / 2) & (np.hypot(P[:, 0], P[:, 2] - T['neck'][2]) < .048 * k), [*lim, s.v['chest', ''], *low], .03 * k); lim.append(s.v['neck', ''])
@@ -146,6 +150,18 @@ class Skeleton:
         s._game_order(k, jr)
         for a in s.v:
             if s.v[a] is None: raise ModError(f'Bone "{" ".join(a)}" was not found in the example mod.')
+        s._doubtful(k)
+
+    def _doubtful(s, k):
+        """a main bone in the wrong place tears the new model, so it is named in the log"""
+        T = s.T; bad = []; seen = {}
+        for a, j in s.v.items():
+            c = s.c[j]; sg = {'L': 1, 'R': -1}.get(a[1], 0); j = int(j)
+            if s.m[j] < .5: continue   # a covered bone carries no points, so its place is unknown
+            if sg and c[0] * sg < -.01 * k or a[0] in ('neck', 'chest', 'pelvis') and abs(c[0]) > .05 * k or a[0] in ('chest', 'pelvis') and abs(c[2]) > .14 * k or a[0] == 'neck' and j != s.v['chest', ''] and not T['shoulder'][1] - .03 * k < c[1] < T['head'][1] + .06 * k or j in seen and {a[0], seen[j][0]} != {'neck', 'chest'}: bad.append(' '.join(a).strip())
+            seen[j] = a
+        s.doubtful = bad
+        if bad: s.log(f"Warning: the character's {', '.join(bad)} could not be recognised with certainty. Look at the running picture; if that part tears, use another example mod of this character.")
 
     def _plausible(s, a, j, k):
         """does bone j carry vertices where body part a of this body type is?"""
@@ -176,7 +192,7 @@ class Skeleton:
         s.corrected = {}
         for a, j in v.items():
             if s.v.get(a) != j and s._plausible(a, j, k): s.corrected[a] = (s.v.get(a), j); s.v[a] = j
-        if s.v['neck', ''] is None: s.v['neck', ''] = L + 3 if s.order == 'by name' and L + 3 < s.nm else s.v['chest', '']   # a covered neck may carry no vertices
+        if s.v['neck', ''] is None: s.v['neck', ''] = L + 3 if s.order == 'by name' and s._plausible(('neck', ''), L + 3, k) else s.v['chest', '']   # a covered neck may carry no vertices
         if spine and s.c[spine[-1]][1] > s.T['shoulder'][1] - .20 * k:
             new = [s.v['pelvis', '']] + [x for x in spine if x != s.v['pelvis', '']]
             if new != s.spine: s.corrected['spine', ''] = (s.spine, new); s.spine = new; s.v['chest', ''] = new[-1]

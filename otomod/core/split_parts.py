@@ -3,10 +3,11 @@ import cv2
 from .base import *
 
 
-def split_parts(S, kind, bone_groups, log=print):
+def split_parts(S, kind, bone_groups, log=print, dark=False):
     """splits S.parts in place; returns the new list of kinds"""
-    from .texture import point_colors, looks_like_skin
+    from .texture import point_colors, looks_like_skin, find_dark_skin, DARK
     if 'face' in kind and 'hair' in kind: return kind
+    DARK[0] = dark
     ar, _, jn = bone_groups(S); head_bones = A([a[0] == 'head' for a in ar]); ks = S.joint('head'); K = []   # K: islands attached to the head
     for n, (b, j) in enumerate(zip(S.parts, kind)):
         if j == 'skip' or b['image'] is None or not len(b['F']): continue
@@ -14,9 +15,10 @@ def split_parts(S, kind, bone_groups, log=print):
         ht = h[b['F']].mean(1); total = np.bincount(cp); found = np.bincount(cp, ht) / total
         for k in np.flatnonzero((found > .5) | (np.bincount(cp, ht > .8) > 60)):
             t = np.flatnonzero((cp == k) & ((ht > .5) if found[k] <= .9 else True)); x = b['P'][np.unique(b['F'][t])]
-            if len(t): K.append(dict(n=n, t=t, x=x, lo=x.min(0), hi=x.max(0), skin_share=float((looks_like_skin(col[t]) * areas[t]).sum() / max(areas[t].sum(), 1e-12)), col=np.median(col[t], 0), area=areas[t].sum(), h=found[k], origin_kind=kind[n]))
+            if len(t): K.append(dict(n=n, t=t, x=x, lo=x.min(0), hi=x.max(0), skin_share=float((looks_like_skin(col[t], True) * areas[t]).sum() / max(areas[t].sum(), 1e-12)), col=np.median(col[t], 0), area=areas[t].sum(), h=found[k], origin_kind=kind[n]))
     if not K: return kind
     facial = [k for k in K if k['skin_share'] > .45 and k['lo'][0] < -.03 and k['hi'][0] > .03 and k['hi'][1] - k['lo'][1] > .08 and abs(k['x'][:, 0].mean()) < .02] if 'face' not in kind else [k for k in K if k['origin_kind'] == 'face']
+    if not facial and not dark and find_dark_skin(S, kind, lambda *a: None, ('body',)): return split_parts(S, kind, bone_groups, log, True)   # the hands are dark, so the face is looked for again as dark skin
     if not facial: log("Warning: the model's face could not be separated automatically."); return kind
     f = max(facial, key=lambda k: k['area'])
     if 'face' not in kind:

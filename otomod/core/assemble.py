@@ -11,7 +11,7 @@ from .hanging import let_hang, cape_chains, cape_weights
 from .sway import physics_chains, hair_motion, tail_motion
 
 KINDS = ('body', 'hair', 'accessory', 'neck', 'face', 'skip')
-EYE_CENTERS = {'Small female': [.0400, 1.1060, .0860], 'Medium female': [.0403, 1.3820, .0910], 'Tall female': [.0400, 1.5840, .1035], 'Medium male': [.0400, 1.5000, .1150], 'Tall male': [.0400, 1.6750, .0600]}
+EYE_CENTERS = {'Small female': [.0456, 1.1021, .0898], 'Medium female': [.0421, 1.3824, .0917], 'Tall female': [.0408, 1.5642, .1070], 'Medium male': [.0418, 1.4575, .1111], 'Tall male': [.0381, 1.7016, .0791]}   # middle values of 126 original characters
 DEFAULTS = dict(head=1.0, width=1.0, depth=1.0, arm=1.0, leg=1.0, shoe=1.0, heel=1.0, hang=1.0, cloth_sway=.25, hair_motion=.80, tail_motion=.70, collar_lift=.0025, collar=1.0, forehead=1.0, body_fit=1.0, skirt_follow=1.0, flow=1.0, outline=.9, glint=1.0)
 
 
@@ -35,7 +35,7 @@ def guess_kinds(S, log=print):
     for b in S.parts:
         n = b.get('words', b['name']).lower(); u = np.unique(b['F']); m = b['B'][u].mean(0) if len(u) else b['B'].mean(0); h = m[head_bones].sum(); X = b['P'][u] if len(u) else b['P']; headwear = re.search(r'hat|cap(?!e)|crown|helm|tiara', n) and np.abs(X.mean(0) - S.joint('head')).max() < .4
         if np.abs(X).max() > 4 and b['image'] is not None and m[loose_bones].sum() < .5: log(f'Warning: {b["name"]} was skipped because its coordinates are broken in the model file.')
-        if b['image'] is None or re.search(r'weapon(?!.*body)|prop\b|(?:^|_)ef(?:_|\d|$)|effect|glass_?fx|petb|chongwu', n) or m[loose_bones].sum() > .6 and not headwear or np.abs(X).max() > 4: j = 'skip'
+        if b['image'] is None or b.get('shell') or re.search(r'weapon(?!.*body)|prop\b|(?:^|_)ef(?:_|\d|$)|effect|glass_?fx|petb|chongwu', n) or m[loose_bones].sum() > .6 and not headwear or np.abs(X).max() > 4: j = 'skip'
         elif re.search(r'face|eye|brow|lash|mouth|teeth|tongue|iris|screen|skin_face|expression', n) or h > .5 and re.search(r'(?:^|[_ ])head(?:[_ ]|$)', n) and not re.search(r'hair|hat|dress|band|wear|gear|piece|acc|orn', n) or m[mt].sum() > .02 and h > .9: j = 'face'
         elif re.search(r'hair|toufa|bangs', n) and not re.search('metal|acc|band', n) and h > .5 or m[rb].sum() > .5: j = 'hair'
         elif len(b['F']) < 900 and np.ptp(X, axis=0).max() < .2 and m[neck_bones].sum() > .15 and 'neck' in n + ' '.join(S.english[i].lower() for i in np.argsort(-m)[:2]): j = 'neck'
@@ -61,6 +61,8 @@ class Assembly:
         flatten_feet(S, kind, log); s.strands = let_hang(S, kind, s.ar, s.depth, s.jn, s._source_ground(), s.a['hang'], log)
         s._find_slots(); s._find_iris(); s._find_neck(); s._build_transforms(); s._pair_tails(); s._transfer(); s._fit_body(); s._hair_over_forehead(); s._neck_behind_hair(); s._assemble(); s._bands_over_neck()
 
+    kf = property(lambda s: HEAD_SIZE[s.R.body_type])   # head measures follow the head, body measures (k) the height
+
     # ---------- material from the example mod
     def _find_slots(s):
         """draw slots for hair and body, following the example mod"""
@@ -82,11 +84,12 @@ class Assembly:
                 q = P[u][D[u, i] > .5]
                 if len(q) < 8 or np.ptp(q, axis=0).max() > .075 or not .020 < q[:, 0].mean() < .075 or q[:, 2].mean() < .02 or abs(q[:, 1].mean() - y0[1]) > .06: continue
                 c = (q.min(0) + q.max(0)) / 2
+                if (np.abs(c - y0) > [.018, .045, .035]).any(): continue   # an ornament on the fringe
                 for j in range(D.shape[1]):
                     if j == i or not .5 < m[j] / m[i] < 2: continue
                     r = P[u][D[u, j] > .5]
                     if len(r) and np.abs((r.min(0) + r.max(0)) / 2 * FX - c).max() < .006:
-                        score = -np.linalg.norm(c - y0)
+                        score = -np.linalg.norm(c - y0) + .05 * (D.shape[1] <= 4 or 'eye' in b['name'].lower())   # a part with two bones of its own is the eyes, one on the head may be an ornament
                         if best is None or score > best[0]: best = (score, b, i, j, c)
         if best is None: s.eye = A(EYE_CENTERS[s.R.body_type]); s.log("Warning: no iris found in the example mod; eye position uses the body type's standard values."); return
         _, b, i, j, c = best; s.eye = c; D = b['D']; o = []
@@ -204,12 +207,12 @@ class Assembly:
         chin = P[P[:, 1].argmin()].astype(float); low = shoulder[1] - .16
         if not low < shoulder[1] < chin[1]: return
         # the game's own chin decides: the collar may come up to it with a small part of the gap the model has there
-        real = s.eye[1] - .088 * k; zn = s.R.neck_ends[0][2]; tops = []
+        real = s.eye[1] - .088 * np.sqrt(k); zn = s.R.neck_ends[0][2]; tops = []
         for b, j in zip(S.parts, s.kind):
             if j != 'body' or not len(b['F']) or b['image'] is None: continue
             u = np.unique(b['F']); u = u[(b['P'][u, 1] > shoulder[1]) & (b['P'][u, 1] < chin[1] + .04) & (np.abs(b['P'][u, 0]) < .05)]; Q = s.torso(b['P'][u].astype(float)); front = (np.hypot(Q[:, 0], Q[:, 2] - zn) < .085 * k) & (Q[:, 2] > zn + .015 * k); u, Q = u[front], Q[front]
             from .texture import point_colors, looks_like_skin
-            if len(u): cloth = ~looks_like_skin(point_colors(S.image[b['image']], b['UV'][u])); tops.append(np.c_[Q[cloth, 1], b['P'][u][cloth, 1]])
+            if len(u): cloth = ~looks_like_skin(point_colors(S.image[b['image']], b['UV'][u]), True); tops.append(np.c_[Q[cloth, 1], b['P'][u][cloth, 1]])
         tops = np.concatenate(tops) if tops else np.zeros((0, 2))
         if len(tops) < 8: return
         i = int(np.argsort(tops[:, 0])[int(len(tops) * .97)]); gap = float(np.clip((chin[1] - tops[i, 1]) * s.sk * .6, .006 * k, .028 * k)); extra = float(np.clip(tops[i, 0] - (real - gap), 0, .05 * k))
@@ -328,7 +331,7 @@ class Assembly:
         R, S = s.R, s.S; nm = R.nm; E = np.eye(nm); s.Q, s.D = [], []; b = R.b; u = np.unique(np.concatenate([g['F'] for g in b['image']])); Dl = b['D'][u][:, s.others].astype(float) if s.others else np.zeros((len(u), 0)); ok = Dl.sum(1) > .5; Xl = b['P'][u][ok]; Dl = Dl[ok]; Dl /= np.maximum(Dl.sum(1, keepdims=True), 1e-9); ek = {q for r, *_ in s.target_tails for q in r}; tl = A([q not in ek for q in s.others], bool); upper = Xl[:, 1] > R.T['shoulder'][1] - .30 * s.k; hair_bones = (Dl[:, tl].sum(1) > .5 if len(tl) else np.zeros(len(Xl), bool))
         s.chains = cape_chains(R, s.others, s.k) if s.strands else []
         if s.strands: s.log(f'Long sleeves and hair move with {len(s.chains)} cape bone chains' if s.chains else 'This character has no cape bones; long sleeves and hair follow the torso.')
-        s.physics = physics_chains(R, getattr(R, 'meshes', [R.b]), s.eye); count = lambda *r: sum(h['root'] in r for h in s.physics); s.log(f'Physics bones of the character: {count("head")} hair chains, {count("hips", "back")} chains at the hips and back'); s.motion = {}; tail_bones = s._plain_tail()
+        s.physics = physics_chains(R, getattr(R, 'meshes', [R.b]), s.eye); R.head_chains = [i for h in s.physics if h['root'] == 'head' for i in h['bones']]; count = lambda *r: sum(h['root'] in r for h in s.physics); s.log(f'Physics bones of the character: {count("head")} hair chains, {count("hips", "back")} chains at the hips and back'); s.motion = {}; tail_bones = s._plain_tail()
         tail_points = [b['P'][b['B'][:, tail_bones].sum(1) > .6] for b, j in zip(S.parts, s.kind) if tail_bones and j not in ('skip', 'face') and len(b['P'])]; tail_points = np.concatenate(tail_points) if tail_points else np.zeros((0, 3)); hung = s._hang_tail(tail_bones, float(np.linalg.norm(tail_points - S.pos[tail_bones[0]], axis=1).max())) if len(tail_points) else None
         for b, jn in zip(S.parts, s.kind):
             P, B = b['P'], b['B'].astype(float); n = len(P)
@@ -458,7 +461,7 @@ class Assembly:
         """a choker is a closed band close to the skin: where the character's neck is wider or shaped differently it is moved out, together with its bow and buckle, until it lies on the skin"""
         k, R = s.k, s.R; low, high = R.neck_ends[0][1] - .03 * k, R.neck_ends[1][1] + .02 * k; X = []
         from .texture import point_colors, looks_like_skin
-        bare = lambda o: np.ones(len(o['F']), bool) if o['tex'] == 'Neck' else looks_like_skin(point_colors(s.S.image[int(o['tex'][1:])], o['UV'][o['F']].mean(1)))
+        bare = lambda o: np.ones(len(o['F']), bool) if o['tex'] == 'Neck' else looks_like_skin(point_colors(s.S.image[int(o['tex'][1:])], o['UV'][o['F']].mean(1)), True)
         body = [o for o in s.O if o['slot'] == 'body' and (o['tex'] == 'Neck' or o['tex'][1:].isdigit())]
         for o in body:
             c = o['P'][o['F']].mean(1); F = o['F'][(c[:, 1] > low) & (c[:, 1] < high) & (np.hypot(c[:, 0], c[:, 2] - R.neck_ends[0][2]) < .06 * k)]
@@ -472,7 +475,7 @@ class Assembly:
                 x = P[v]; size = np.ptp(x, axis=0)
                 if not (low < x[:, 1].mean() < high and size[1] < .035 * k and .04 * k < size[0] < .10 * k and size[2] > .6 * size[0]): continue
                 m = (x.min(0) + x.max(0)) / 2; a = np.arctan2(x[:, 0] - m[0], x[:, 2] - m[2])
-                if len(np.unique(((a + np.pi) / (2 * np.pi) * 12).astype(int) % 12)) == 12 and not looks_like_skin(point_colors(s.S.image[int(o['tex'][1:])], o['UV'][F[cp == q]].mean(1))).mean() > .5: bands.append((v, m))
+                if len(np.unique(((a + np.pi) / (2 * np.pi) * 12).astype(int) % 12)) == 12 and not looks_like_skin(point_colors(s.S.image[int(o['tex'][1:])], o['UV'][F[cp == q]].mean(1)), True).mean() > .5: bands.append((v, m))
             for v, m in bands:
                 polar = lambda Q: (np.arctan2(Q[:, 0] - m[0], Q[:, 2] - m[2]), np.hypot(Q[:, 0] - m[0], Q[:, 2] - m[2])); n = 48; bins = lambda a: ((a + np.pi) / (2 * np.pi) * n).astype(int) % n; x = P[v]; a, r = polar(x); tilt = np.linalg.lstsq(np.c_[x[:, [0, 2]], np.ones(len(x))], x[:, 1], rcond=None)[0]; off = lambda Q: Q[:, 1] - np.c_[Q[:, [0, 2]], np.ones(len(Q))] @ tilt; h = np.abs(off(x)).max()
                 near = X[np.abs(off(X)) < h + .002 * k]; sa, sr = polar(near)
@@ -492,11 +495,11 @@ class Assembly:
 
     def _real_face(s, az, el):
         """distance of the game's face from the middle of the head in the given directions (degrees); NaN where the head is open"""
-        g = np.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'real_face.npy')); i, j = np.round((np.asarray(el) + 54) / 1.5).astype(int), np.round((np.asarray(az) + 96) / 1.5).astype(int); ok = (i >= 0) & (i < g.shape[0]) & (j >= 0) & (j < g.shape[1]); return np.where(ok, g[i.clip(0, g.shape[0] - 1), j.clip(0, g.shape[1] - 1)], np.nan) * s.k
+        g = np.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'real_face.npy')); i, j = np.round((np.asarray(el) + 54) / 1.5).astype(int), np.round((np.asarray(az) + 96) / 1.5).astype(int); ok = (i >= 0) & (i < g.shape[0]) & (j >= 0) & (j < g.shape[1]); return np.where(ok, g[i.clip(0, g.shape[0] - 1), j.clip(0, g.shape[1] - 1)], np.nan) * s.kf
 
     def _hair_over_forehead(s):
         """the game keeps the character's own face and forehead: hair that dips below it is raised, and slits between locks through which the forehead shows are closed from behind"""
-        k = s.k; c = s.head_middle = A([0, s.eye[1], s.eye[2] - .085 * k]); hair = [n for n, j in enumerate(s.kind) if j == 'hair' and s.Q[n] is not None and len(s.S.parts[n]['F'])]; s.slits = None
+        k = s.kf; c = s.head_middle = A([0, s.eye[1], s.eye[2] - .085 * k]); hair = [n for n, j in enumerate(s.kind) if j == 'hair' and s.Q[n] is not None and len(s.S.parts[n]['F'])]; s.slits = None
         if not hair or s.a['forehead'] <= 0: return
         step = 1.5; az, el = np.meshgrid(np.arange(-90, 91, step), np.arange(-20, 52, step)); face = s._real_face(az, el); v = np.stack([np.sin(np.radians(az)) * np.cos(np.radians(el)), np.sin(np.radians(el)), np.cos(np.radians(az)) * np.cos(np.radians(el))], -1).reshape(-1, 3)
         def directions(points=500000):
@@ -518,7 +521,7 @@ class Assembly:
 
     def _add_slit_cover(s, E):
         if getattr(s, 'slits', None) is None: return
-        m, face, v = s.slits; P = (s.head_middle + v * (np.where(np.isfinite(face), face, 0) + .0022 * s.k)[..., None]).reshape(-1, 3); h, w = m.shape; i = np.arange(h * w).reshape(h, w); q = m[:-1, :-1] & m[1:, :-1] & m[:-1, 1:] & m[1:, 1:]; a, b, c, d = i[:-1, :-1][q], i[:-1, 1:][q], i[1:, 1:][q], i[1:, :-1][q]
+        m, face, v = s.slits; P = (s.head_middle + v * (np.where(np.isfinite(face), face, 0) + .0022 * s.kf)[..., None]).reshape(-1, 3); h, w = m.shape; i = np.arange(h * w).reshape(h, w); q = m[:-1, :-1] & m[1:, :-1] & m[:-1, 1:] & m[1:, 1:]; a, b, c, d = i[:-1, :-1][q], i[:-1, 1:][q], i[1:, 1:][q], i[1:, :-1][q]
         if len(a): s.add_piece('hair', 'slit cover', 'Cap', P, np.r_[np.c_[a, b, c], np.c_[a, c, d]], np.full((len(P), 2), .5), np.tile(E[s.R.v['head', '']], (len(P), 1)), unit(P - s.head_middle), 'hair', 0, AO=1)
 
     def _neck_behind_hair(s):
@@ -532,7 +535,7 @@ class Assembly:
         for name, Q, D, b in [(b['name'], s.Q[n], s.D[n], b) for n, b in enumerate(s.S.parts) if s.Q[n] is not None and s.kind[n] in ('body', 'neck') and len(b['F'])] + [(*x, None) for x in neck]:
             a, r = polar(Q); u = np.where((Q[:, 1] > low) & (Q[:, 1] < high) & (np.abs(a) < 1.5) & (r < .115 * k) & (True if D is None else D[:, [s.R.v[x] for x in s.R.v if x[0] in ('neck', 'chest', 'head', 'clavicle')]].sum(1) > .6))[0]
             if D is None: u = np.intersect1d(u, s.neck)
-            elif b['image'] is not None: u = u[looks_like_skin(point_colors(s.S.image[b['image']], b['UV'][u]))]   # only skin: collars, tails and backpacks keep their place
+            elif b['image'] is not None: u = u[looks_like_skin(point_colors(s.S.image[b['image']], b['UV'][u]), True)]   # only skin: collars, tails and backpacks keep their place
             if not len(u): continue
             d, i = tree.query(np.c_[a[u] * .05 * k, Q[u, 1]], 12, distance_upper_bound=.016 * k); ok = np.isfinite(d); near = np.where(ok, hr[np.where(ok, i, 0)], np.nan); some = ok.sum(1) >= 3; q = np.full(len(u), 9.); q[some] = np.nanquantile(near[some], .35, axis=1)
             pull = np.clip(r[u] - (q - .005 * k), 0, .45 * r[u]) * sm(low, low + .03 * k, Q[u, 1]) * (1 - sm(1.2, 1.5, np.abs(a[u])))
@@ -571,7 +574,7 @@ class Assembly:
         for n, b in enumerate(s.S.parts):
             if s.kind[n] not in ('body', 'accessory') or s.Q[n] is None or not len(b['F']): continue
             g = b['F'][box(s.Q[n][b['F']].mean(1))]
-            if len(g) and b['image'] is not None: g = g[~looks_like_skin(point_colors(s.S.image[b['image']], b['UV'][g].mean(1)))]
+            if len(g) and b['image'] is not None: g = g[~looks_like_skin(point_colors(s.S.image[b['image']], b['UV'][g].mean(1)), True)]
             if len(g): cloth.append(sample_points(s.Q[n], g, 80000)[0] - mid)
         def under_collar(c, reach, up):
             if not cloth: return np.zeros(len(c), bool)
@@ -610,7 +613,7 @@ class Assembly:
                 else:
                     from .texture import point_colors, looks_like_skin
                     c = Q[F].mean(1); rj = np.hypot(c[:, 0], c[:, 2] - R.neck_ends[0][2]) < .075 * s.k; dk = rj & (c[:, 1] > s.join_height + .012 * s.k) & (c[:, 1] < s.eye[1] + .05 * s.k)   # higher up it is a hat, whose lining may look like skin
-                    if dk.any() and jn == 'body': kl = np.zeros(len(F), bool); kl[dk] = looks_like_skin(point_colors(S.image[b['image']], b['UV'][F[dk]].mean(1)));  F = F[~kl]   # the model's neck above the join is replaced by the original neck
+                    if dk.any() and jn == 'body': kl = np.zeros(len(F), bool); kl[dk] = looks_like_skin(point_colors(S.image[b['image']], b['UV'][F[dk]].mean(1)), True);  F = F[~kl]   # the model's neck above the join is replaced by the original neck
                     u = np.unique(F); u = u[(np.hypot(Q[u, 0], Q[u, 2] - R.neck_ends[0][2]) < .11 * s.k) & (Q[u, 1] > s.join_height - .01 * s.k) & (Q[u, 1] < R.neck_ends[1][1] + .03 * s.k)]
                     if len(u): Q, remaining = push_out(Q, F, u, s.neck_samples, s.a['collar_lift']); s.log(f'{b["name"]}: {len(u)} vertices near the neck checked, still intersecting: {remaining}')
             rb = jn == 'hair'; tx = f'{"H" if rb else "O"}{b["image"]}'; s.add_piece('hair' if rb else 'body', f'{b["name"]}#{n}', tx, Q, F, b['UV'], s.D[n], N, 'hair' if rb else 'cloth', head=jn == 'accessory', **({'legs': (R.v['thigh', 'L'], R.v['thigh', 'R'])} if b.get('web') else {}))
@@ -626,13 +629,13 @@ class Assembly:
         if hr:   # skull cover behind the hair so there are no see-through gaps
             HP, HF, z = [], [], 0
             for o in hr: HP.append(o['P']); HF.append(o['F'] + z); z += len(o['P'])
-            HP, HF = np.concatenate(HP), np.concatenate(HF); m = s.eye; c = A([0, m[1] + .055 * s.k, m[2] - .092 * s.k]); near = np.linalg.norm(HP[HF].mean(1) - c, axis=1) < .20 * s.k
-            try: P, F, N = skullcap.skull_cover(HP, HF[near], c, m[1] - .055 * s.k, lambda y: np.interp(y, [m[1] - .01 * s.k, m[1] + .09 * s.k], [m[2] - .066 * s.k, m[2] - .030 * s.k]), (.078 * s.k, m[2] - .125 * s.k, m[2] - .09 * s.k, m[1] - .01 * s.k, m[1] + .08 * s.k), s.neck_samples if s.neck is not None else None); s.add_piece('hair', 'skull cover', 'Cap', P, F, np.full((len(P), 2), .5), np.tile(E[R.v['head', '']], (len(P), 1)), N, 'hair', 0, AO=1)
+            HP, HF = np.concatenate(HP), np.concatenate(HF); m = s.eye; c = A([0, m[1] + .055 * s.kf, m[2] - .092 * s.kf]); near = np.linalg.norm(HP[HF].mean(1) - c, axis=1) < .20 * s.kf
+            try: P, F, N = skullcap.skull_cover(HP, HF[near], c, m[1] - .055 * s.kf, lambda y: np.interp(y, [m[1] - .01 * s.kf, m[1] + .09 * s.kf], [m[2] - .066 * s.kf, m[2] - .030 * s.kf]), (.078 * s.kf, m[2] - .125 * s.kf, m[2] - .09 * s.kf, m[1] - .01 * s.kf, m[1] + .08 * s.kf), s.neck_samples if s.neck is not None else None); s.add_piece('hair', 'skull cover', 'Cap', P, F, np.full((len(P), 2), .5), np.tile(E[R.v['head', '']], (len(P), 1)), N, 'hair', 0, AO=1)
             except Exception as e: s.log(f'Skull cover skipped: {e}')
 
     def _add_ears(s):
         """human ears belong to the model's face mesh, which is not used because the game has its own face; they are taken from there and fixed to the head"""
-        n = 0; k = s.k; ey = s.eye
+        n = 0; k = s.kf; ey = s.eye
         whole = s.neck is not None and s.R.b.get('neck_faces') is not None   # the original piece has fitting human ears; only pointed ears of the model take their place
         for b, j in zip(s.S.parts, s.kind):
             if j != 'face' or b['image'] is None or len(b['F']) < 400: continue

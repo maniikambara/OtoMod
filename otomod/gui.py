@@ -191,7 +191,8 @@ class App(ctk.CTk):
             v = ctk.StringVar(value=KINDS[(kind or [x['kind'] for x in r['parts']])[i]]); s.kind.append(v); s.label(s.part_list, b['name'][:44], 13, wraplength=300).grid(row=3 * i, column=0, sticky='w', padx=8, pady=(10, 0)); s.label(s.part_list, f'{b["triangles"]:,} triangles', 12, redup=True).grid(row=3 * i + 1, column=0, sticky='w', padx=8); s._option_menu(s.part_list, v, KINDS.values(), PANEL).grid(row=3 * i + 2, column=0, sticky='ew', padx=8, pady=(2, 4))
         s.inspected_inputs = s._fingerprint(); s._load_preview('source', r['preview'])
 
-    def _fingerprint(s): return s.v['model'].get(), s.v['example'].get()
+    def _fingerprint(s):
+        f = s.v['model'].get(); return f, s.v['example'].get(), (os.path.getmtime(f), os.path.getsize(f)) if os.path.isfile(f) else None
 
     # ---------- adjustments page
     def _build_adjust(s):
@@ -242,11 +243,15 @@ class App(ctk.CTk):
 
     # ---------- project
     def collect_project(s):
-        p = {k: s.v[k].get().strip() for k in ('model', 'example', 'genshin', 'mod', 'origin', 'output', 'version', 'example_credit', 'blender')}; slug = lambda x: re.sub(r'[^a-z0-9]+', '', x.lower()); p['name'] = f'{slug(p["mod"])}-{slug(p["genshin"])}'; p['changes'] = [x.strip() for x in s.v['changes'].get().split(';') if x.strip()]; p['body_type'] = '' if s.v['body_type'].get() == 'Automatic' else s.v['body_type'].get(); p['work'] = os.path.join(WORK, p['name']); p['settings'] = {k: round(v.get(), 3) for k, v in s.g.items()} | {'metal': s.v_metal.get()}
-        if s.loaded.get('name') == p['name']: p |= {k: s.loaded[k] for k in ('features', 'history') if k in s.loaded}   # README text that has no field in the GUI
+        from core.engine import safe_name
+        p = {k: s.v[k].get().strip() for k in ('model', 'example', 'genshin', 'mod', 'origin', 'output', 'version', 'example_credit', 'blender')}; same = bool(s.loaded) and all(s.loaded.get(k) == p[k] for k in ('mod', 'genshin')); p['name'] = s.loaded.get('name') if same and s.loaded.get('name') else safe_name(p);   # an opened project keeps its own name
+        p['changes'] = [x.strip() for x in s.v['changes'].get().split(';') if x.strip()]; p['body_type'] = '' if s.v['body_type'].get() == 'Automatic' else s.v['body_type'].get(); p['work'] = os.path.join(WORK, p['name']); p['settings'] = {k: round(v.get(), 3) for k, v in s.g.items()} | {'metal': s.v_metal.get()}
+        if same: p |= {k: s.loaded[k] for k in ('features', 'history') if k in s.loaded}   # README text that has no field in the GUI
+        if same: p['settings'] = {k: v for k, v in s.loaded.get('settings', {}).items() if k not in s.g and k not in ('metal', 'skin_color', *(['base_face'] if s.info or s.loaded.get('example') != p['example'] else []))} | p['settings']   # settings without a slider
         if s.skin: p['settings']['skin_color'] = s.skin
         w = s.v['face'].get()
-        if s.info and w in s.face: p['settings']['base_face'] = s.face[w]
+        if s.info and w in s.face:
+            old = s.loaded.get('settings', {}).get('base_face', '') if same else ''; p['settings']['base_face'] = old if os.path.basename(old) == w and os.path.isfile(old) and not os.path.isfile(s.face[w]) else s.face[w]   # the example folder was moved since the parts were listed
         if s.info and s.inspected_inputs == s._fingerprint(): p['kind'] = [next(k for k, t in KINDS.items() if t == v.get()) for v in s.kind]; p['info'] = s.info
         return p
 
@@ -276,7 +281,7 @@ class App(ctk.CTk):
         try: p = json.load(open(f, encoding='utf-8'))
         except (OSError, ValueError): return s._set_status('The project file could not be read.', True)
         s.loaded = p; [s.v[k].set(p[k]) for k in ('model', 'example', 'genshin', 'mod', 'origin', 'output', 'version', 'example_credit', 'blender') if p.get(k)]; s.v['changes'].set('; '.join(p.get('changes', []))); s.v['body_type'].set(p.get('body_type') or 'Automatic'); s._reset_defaults(); a = p.get('settings', {}); [v.set(a[k]) for k, v in s.g.items() if k in a]; s.v_metal.set(a.get('metal', True)); s._set_skin(a.get('skin_color')); s.info = None; s.kind = []; [w.destroy() for w in s.part_list.winfo_children()]; s.previews.pop('source', None)
-        if p.get('info') and os.path.isfile(p['info']['preview']): s.v['face'].set(os.path.basename(a.get('base_face', 'Automatic'))); s._fill_parts(p['info'], p.get('kind'))
+        if p.get('info'): s.v['face'].set(os.path.basename(a.get('base_face', 'Automatic'))); s._fill_parts(p['info'], p.get('kind'))
         s._set_status(f'Project opened: {os.path.basename(f)}'); s.show('materials')
 
     # ---------- jobs
@@ -323,7 +328,9 @@ class App(ctk.CTk):
 
     def _receive(s, r):
         if s.job_stage == 'inspect': s._fill_parts(r); s.show('parts'); return
-        s.result = r; [s._load_preview(k, f) for k, f in zip(('Full body', 'Head', 'Run test'), r['preview'])]; i = r['info']; s.result_text.configure(text=f'{os.path.normpath(r["zip"])}\n{str(i["MB"]).replace(".", ",")} MB, {i["files"]} files, zip contents verified. Press F10 in game after extracting. You still need to check the look in game yourself.'); s.b_folder.configure(state='normal'); s.tab_bar.set('Full body'); s.show('result')
+        s.result = r
+        if not r['preview']: s.result_view.configure(text='The mod is ready, but its pictures could not be rendered. See Process log.')
+        [s._load_preview(k, f) for k, f in zip(('Full body', 'Head', 'Run test'), r['preview'])]; i = r['info']; s.result_text.configure(text=f'{os.path.normpath(r["zip"])}\n{str(i["MB"]).replace(".", ",")} MB, {i["files"]} files, zip contents verified. Press F10 in game after extracting. You still need to check the look in game yourself.'); s.b_folder.configure(state='normal'); s.tab_bar.set('Full body'); s.show('result')
 
     def _finished(s, exit_code):
         s.job = None; s._set_busy(False)

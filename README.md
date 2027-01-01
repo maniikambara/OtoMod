@@ -10,8 +10,9 @@ It runs on your own computer and never uploads your files.
 - Lets hair swing with the character's own hair bones, and tails with the character's tail, coat tails or skirt, where those bones exist.
 - Uses the example mod's mesh first. When you have downloaded the original character files, they fill in what the example lacks, such as missing bones or hashes. The skin's shadow material and the iris position also come from them, so the neck and eyes fit the game's own face.
 - Creates Diffuse and LightMap textures between 1088 and 2048 px, gives the character the model's own skin color, and moves eye makeup and face marks to the character's face.
+- Tries the finished mesh in five poses (both strides of a run, raised arms, sitting, looking aside) and repairs weights where the mesh tears. The log gives the result as numbers.
 - Orders triangles for faster drawing.
-- Writes the `.ini` and a README, packs the zip, and opens it again to check that every file is there.
+- Writes the `.ini` and a README, packs the zip, and opens it again to check the files, hashes, weights, mesh and texture formats.
 - Shows previews: full body, head and a running pose.
 
 The character's face shape is never changed. Only its texture is.
@@ -59,7 +60,7 @@ Keyboard: Tab moves between controls, Enter or Space presses them, arrow keys mo
 
 ### What the inputs need
 
-- **Model**: a `.glb` or `.fbx` with bones, weights and textures. Bip001, ValveBiped, Mixamo, VRM and common Blender bone names are recognised. Names of bones, meshes, materials and textures may be in English, Indonesian, Japanese (including MMD), Korean, Chinese or Russian. Draco-compressed files work too.
+- **Model**: a `.glb` or `.fbx` with bones and weights, and with textures or plain material colors. Bip001, ValveBiped, Mixamo, VRM and common Blender bone names are recognised. Names of bones, meshes, materials and textures may be in English, Indonesian, Japanese (including MMD), Korean, Chinese or Russian. Draco-compressed files work too.
 - An `.fbx` model, or a `.zip` with an `.fbx` and its textures, is converted through Blender the first time it is opened. If the file does not say which image belongs to which material, OtoMod matches them by name and lists the materials it could not match. Then write `<model name>.textures.txt` next to the model, one line per material: `common.0 = cloth_albedo.png`. Two images joined with `+` are laid over each other: `eye = white.png + iris.png`.
 - Skeletons whose bones carry only numbers are recognised by where the bones stand.
 - **Example mod**: a GIMI mod that replaces the whole body of the same character, with its `.ini`, `.buf`, `.ib` and texture files. The hashes come from it, so use one made for the outfit you want to replace. If it has no readable mesh and the original files are downloaded, those are used instead. Type the character's name in full so OtoMod can find them.
@@ -70,6 +71,7 @@ Keyboard: Tab moves between controls, Enter or Space presses them, arrow keys mo
 |---|---|
 | The game face pokes through the hair | Raise Head and hair size |
 | The skirt cuts into the thighs | Lower Cloth sway |
+| The log reports stretched edges | Look at the running picture. Lower Cloth sway or Hair motion if the stretch shows |
 | Hair or a tail moves too much, or cuts into the body | Lower Hair motion or Tail motion |
 | White cloth glares | Lower White brightness |
 | Colors too bright | Lower Overall brightness |

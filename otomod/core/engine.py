@@ -1,12 +1,12 @@
 """OtoMod workflow: inspect -> build. Used by the GUI, or directly: python -m core.engine project.json [inspect or build]"""
-import json, os, re, shutil, sys, tempfile, time
+import hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, unicodedata
 import warnings; warnings.filterwarnings('ignore')
 from .base import *
 from .source import Source
 from .example import Example
 from .skeleton import Skeleton, BODY_TYPES
 from .assemble import Assembly, guess_kinds, KINDS, DEFAULTS
-from . import texture as tk, writer, preview, originals, face_shape
+from . import texture as tk, writer, preview, originals, face_shape, finish, quality
 from .face_shape import find_opening
 from PIL import Image
 
@@ -22,7 +22,12 @@ def find_blender():
 def skin_tone(at): return 1 - (1 - at['tone']) * .5   # skin darkens half as much as cloth, or it turns grey
 
 
-def safe_name(p): return p.get('name') or re.sub(r'[^a-z0-9]+', '', p['mod'].lower()) + '-' + re.sub(r'[^a-z0-9]+', '', p['genshin'].lower())
+def latin(x):
+    """name in plain letters for files and the .ini: accents go, other scripts get a short code"""
+    y = re.sub(r'[^A-Za-z0-9 ]+', ' ', unicodedata.normalize('NFKD', x).encode('ascii', 'ignore').decode()).strip(); return y or 'Mod ' + hashlib.md5(x.encode()).hexdigest()[:6]
+
+
+def safe_name(p): return p.get('name') or '-'.join(latin(p[k]).replace(' ', '').lower() for k in ('mod', 'genshin'))
 
 
 def _check_project(p):
@@ -108,6 +113,11 @@ def read_character(p, log):
             if not b['hash']['vlr'] and g['hash']['position'] == b['hash']['position']: b['hash']['vlr'] = g['hash']['vlr']; log('Vertex limit hash missing in the example mod: filled in from the original files')
             if T is not None and g is T.b: C.base[k] = _fill_missing(b, g, T, log)
             if T is not None and g is T.b: C.base[k] = _whole_neck(C.base[k], g, T, log)
+            old = {q: (b['hash'][q], g['hash'][q]) for q in ('position', 'blend', 'texcoord', 'vlr', 'ib') if b['hash'].get(q) and g['hash'].get(q) and b['hash'][q].lower() != g['hash'][q].lower()}
+            if old: log("Warning: the example mod and the original files have different hashes, so one of them belongs to another game version: " + ', '.join(f'{q} {x} / {y}' for q, (x, y) in old.items()) + '. The example is kept. If the mod does not show in the game, use a newer example mod.')
+            for x in C.base[k]['image']:
+                y = next((y for y in g['image'] if y['first'] == x['first']), None)
+                if y and 'NormalMap' in y['tex'] and 'NormalMap' not in x['tex']: x['needs_normal'] = y['tex']['NormalMap']; log(f"{x['name']}: the game uses a NormalMap there and the example does not replace it, so a flat one is added")
             C.base[k]['original'] = g   # the game keeps its own face, so the irises follow the original
         if C.face is None and G.face: C.face = G.face; C.known_hashes |= {G.face['hash']}; log('Face texture missing in the example mod: filled in from the original files')
         C.known_hashes |= {b['hash']['vlr'] for b in C.base if b['hash']['vlr']}
@@ -142,20 +152,22 @@ def inspect(p, log=print, progress=lambda f, t: None):
 
 def build(p, log=print, progress=lambda f, t: None):
     """build the whole mod: folder, zip and preview images"""
-    p = _check_project(p); t0 = time.time(); out = p.get('output') or os.path.join(ROOT, 'output'); name = p['name']; X = ''.join(w[:1].upper() + w[1:] for w in re.findall(r'[A-Za-z0-9]+', p['mod'] + ' ' + p['genshin'])); work = p['work']; os.makedirs(work, exist_ok=True); at = {**TEXTURE_DEFAULTS, **{k: v for k, v in p.get('settings', {}).items()}}
+    p = _check_project(p); t0 = time.time(); out = p.get('output') or os.path.join(ROOT, 'output'); name = p['name']; X = ''.join(w[:1].upper() + w[1:] for w in latin(p['mod']).split() + latin(p['genshin']).split()); work = p['work']; os.makedirs(work, exist_ok=True); at = {**TEXTURE_DEFAULTS, **{k: v for k, v in p.get('settings', {}).items()}}
     progress(.02, 'Reading the source model'); S = Source(p['model'], log, p['blender']); progress(.08, 'Reading the character'); C, R = read_character(p, log); log(f'Body type: {R.body_type}'); tb = guess_kinds(S, log); jn = p.get('kind') or tb
-    if len(jn) != len(S.parts): raise ModError('The part list does not match the model. Run Inspect again.')
+    old = p['info'].get('parts', []) if p.get('kind') and p.get('info') else []   # a few triangles more or less come from OtoMod's own clean-up
+    if len(jn) != len(S.parts) or old and ([x['name'] for x in old] != [b['name'] for b in S.parts] or any(abs(x['triangles'] - len(b['F'])) > max(50, .05 * x['triangles']) for x, b in zip(old, S.parts))): raise ModError('The model has changed since its parts were listed. Press Inspect model again.')
+    tk.find_dark_skin(S, jn, log)
     if not any(j == 'body' for j in jn): raise ModError('No part has the kind "Body and outfit".')
-    progress(.16, "Fitting the model to the character's body"); assembly = Assembly(S, C, R, jn, {k: v for k, v in p.get('settings', {}).items() if k in DEFAULTS}, log); O = assembly.O; materials = tk.material_table(R, assembly, log); progress(.28, 'Computing shading'); writer.prepare(O, materials); writer.back_faces(O, p['blender'], work, log)
+    progress(.16, "Fitting the model to the character's body"); assembly = Assembly(S, C, R, jn, {k: v for k, v in p.get('settings', {}).items() if k in DEFAULTS}, log); O = assembly.O; finish.finish(O, R, assembly.k, log); materials = tk.material_table(R, assembly, log); progress(.28, 'Computing shading'); writer.prepare(O, materials); writer.back_faces(O, p['blender'], work, log)
     base = [('Mesh', R.b, [g['name'] for g in R.b['image']])]
     if assembly.iris and not assembly.iris['main']: base.append(('Eyes', assembly.iris['base'], [g['name'] for g in assembly.iris['base']['image']]))
     for o in O: o['draw'] = ('Mesh', assembly.hair_slot['name']) if o['slot'] == 'hair' else ('Mesh', assembly.body_slot['name']) if o['slot'] == 'body' else ('Mesh' if assembly.iris['main'] else 'Eyes', o['slot'].split(':', 1)[1])
     order = lambda o: (o['draw'], o['tex'] in ('Eyes', 'Cap', 'Neck'), o['tex']); O.sort(key=order); writer.ambient_occlusion(O, p['blender'], work); staging = os.path.join(work, name); shutil.rmtree(staging, ignore_errors=True); os.makedirs(staging); progress(.40, 'Writing mesh and weights'); st = writer.export(O, staging, X, base, materials, assembly.a['outline'])
     mat = {}; F = lambda n: os.path.join(staging, f'{X}{n}.dds'); ks, kt = tk.source_skin_color(S, jn), tk.example_skin_color(C, p.get('settings', {}).get('base_face')); kt = A(p['settings']['skin_color'], float) if p.get('settings', {}).get('skin_color') else kt if ks is None else ks;   # the model keeps its own skin tone
-    log(f'Model skin color {None if ks is None else ks.astype(int).tolist()} -> used {kt.astype(int).tolist()}'); assembly.skin = (ks, kt); at['shine_height'] = assembly.eye[1] + .075 * assembly.k; at['head_center'] = [0, assembly.eye[1] + .055 * assembly.k, assembly.eye[2] - .092 * assembly.k]; at['scale'] = assembly.k; at['skeleton'] = R; tex = [t for t in dict.fromkeys(o['tex'] for o in O) if t[0] in 'HO' and t[1:].isdigit()]; hair = A([60., 56, 60])
+    log(f'Model skin color {None if ks is None else ks.astype(int).tolist()} -> used {kt.astype(int).tolist()}'); assembly.skin = (ks, kt); kf = assembly.kf; at['shine_height'] = assembly.eye[1] + .075 * kf; at['head_center'] = [0, assembly.eye[1] + .055 * kf, assembly.eye[2] - .092 * kf]; at['head_scale'] = kf; at['scale'] = assembly.k; at['skeleton'] = R; tex = [t for t in dict.fromkeys(o['tex'] for o in O) if t[0] in 'HO' and t[1:].isdigit()]; hair = A([60., 56, 60])
     for i, t in enumerate(tex):
         progress(.45 + .28 * i / len(tex), f'Texture {i + 1} of {len(tex)}'); c, al, lm, M = tk.part_textures(S, O, t, materials, (ks, kt), at, log); nm = ('Hair' if t[0] == 'H' else 'Outfit') + t[1:]; tk.save_dds(F(nm + 'Diffuse'), c, al); tk.save_dds(F(nm + 'LightMap'), lm[..., :3], lm[..., 3], False); mat[t] = (nm + 'Diffuse', nm + 'LightMap')
-        if t[0] == 'H': hair = np.median(c[M], 0)
+        if t[0] == 'H': hair = np.median(c[M] if M.any() else c.reshape(-1, 3), 0)
     progress(.75, 'Skin, iris and face'); ps = lambda n, c, k, al: (tk.save_dds(F(n + 'Diffuse'), tk.flat_color(c), al), tk.save_dds(F(n + 'LightMap'), tk.flat_color(materials[k]['lm'][:3]), materials[k]['lm'][3], False), mat.__setitem__(n, (n + 'Diffuse', n + 'LightMap')))
     if any(o['tex'] == 'Neck' for o in O): ps('Neck', kt * skin_tone(at), 'skin', materials['skin']['alpha'])
     if getattr(assembly, 'neck_picture', None): tk.save_dds(F('NeckDiffuse'), tk.neck_texture(*assembly.neck_picture, kt * skin_tone(at)), materials['skin']['alpha'])
@@ -163,13 +175,17 @@ def build(p, log=print, progress=lambda f, t: None):
     if any(o['tex'] == 'Cap' for o in O): ps('Cap', hair * .72, 'hair', materials['hair']['alpha'])
     if any(o['tex'] == 'Eyes' for o in O):
         g, f = assembly.iris['parts'][0]; uv = assembly.iris['b']['UV'][f].mean(1); l = np.median(tk.sample(tk.read_image(g['tex']['LightMap']), uv), 0) if 'LightMap' in g['tex'] else [0, 255, 0, 0]; al = float(np.median(tk.sample(tk.read_image(g['tex']['Diffuse']), uv)[:, 3])) if 'Diffuse' in g['tex'] else materials['hair']['alpha']; tk.save_dds(F('EyesDiffuse'), tk.iris_texture(assembly, log), al); tk.save_dds(F('EyesLightMap'), tk.flat_color(l[:3]), l[3], False); mat['Eyes'] = ('EyesDiffuse', 'EyesLightMap')
-    n = next((g['tex']['NormalMap'] for g in R.b['image'] if 'NormalMap' in g['tex']), None)
+    n = next((f for _, b, _ in base for g in b['image'] if (f := g['tex'].get('NormalMap') or g.get('needs_normal'))), None)
     if n: tk.save_dds(F('NormalMap'), tk.flat_color([128, 128, 128] if np.median(tk.read_image(n)[..., 2]) > 60 else [128, 128, 0]), 255, False)
     at['hair_color'] = hair; at['skin_color'] = (A(at.get('skin_color') or kt, float) * skin_tone(at)).tolist(); w = tk.face_texture(S, C, assembly, at, log)
     if w: tk.save_dds(F('FaceDiffuse'), *w)
-    progress(.84, 'Writing .ini and README'); writer.write_ini(staging, X, f'{name}: {p["genshin"]} as {p["mod"]} ({p["origin"]}). XXMI/GIMI, Global client.', C, base, st, mat, bool(w)); C.original_iris = bool(assembly.iris) and assembly.iris['b'] is not assembly.iris['base']; writer.write_readme(staging, p, S, C); face_shape.write(staging, X, C.opening) if getattr(C, 'opening', None) else None; progress(.87, 'Packing and verifying the zip'); os.makedirs(out, exist_ok=True); zf = os.path.join(out, name + '.zip')
+    progress(.84, 'Writing .ini and README'); writer.write_ini(staging, X, f'{name}: {p["genshin"]} as {p["mod"]} ({p["origin"]}). XXMI/GIMI, Global client.', C, base, st, mat, bool(w)); C.original_iris = bool(assembly.iris) and assembly.iris['b'] is not assembly.iris['base']; writer.write_readme(staging, p, S, C); face_shape.write(staging, X, C.opening) if getattr(C, 'opening', None) else None; os.makedirs(out, exist_ok=True); zf = os.path.join(out, name + '.zip'); quality.report(O, R, assembly.k, log)
+    progress(.87, 'Rendering the result'); pr = []   # before the zip is replaced, so a cancelled build leaves the old one alone
+    try: pr = render_result(O, R, mat, F, work, p['blender'], p.get('angles'), assembly)
+    except (ModError, OSError, subprocess.SubprocessError) as e: log(f'The preview pictures could not be rendered ({e}) The mod itself is not affected.')
+    progress(.95, 'Packing and verifying the zip')
     if os.path.isfile(zf): backup = os.path.join(work, 'backups'); os.makedirs(backup, exist_ok=True); shutil.copy2(zf, os.path.join(backup, time.strftime(f'{name}_%Y%m%d_%H%M%S.zip')))
-    facts = writer.pack_and_verify(staging, zf, name, X, C, base); log('Zip verified: ' + ', '.join(f'{k} {v}' for k, v in facts.items())); progress(.90, 'Rendering the result'); pr = render_result(O, R, mat, F, work, p['blender'], p.get('angles'), assembly); shutil.rmtree(staging, ignore_errors=True); progress(1, f'Finished in {time.time() - t0:.0f} seconds')
+    facts = writer.pack_and_verify(staging, zf, name, X, C, base); log('Zip verified: ' + ', '.join(f'{k} {v}' for k, v in facts.items())); shutil.rmtree(staging, ignore_errors=True); progress(1, f'Finished in {time.time() - t0:.0f} seconds')
     return dict(zip=zf, info=facts, preview=pr, O=O, R=R, assembly=assembly)
 
 
@@ -198,7 +214,7 @@ def _stand_in_face(assembly, work):
     o = []
     for b, j in zip(assembly.S.parts, assembly.kind) if assembly else ():
         if j == 'face' and b['image'] is not None and len(b['F']) > 400:
-            f = os.path.join(work, f'face_{b["image"]}.png'); im = np.asarray(assembly.S.image[b['image']]).astype(float); q = np.concatenate([tk.point_colors(im, x['UV'][x['F']].mean(1)) for x, y in zip(assembly.S.parts, assembly.kind) if y == 'face' and x['image'] == b['image'] and len(x['F'])]); q = q[tk.looks_like_skin(q)]; r = assembly.skin[1] / np.median(q, 0) if len(q) > 40 else np.ones(3); w = (np.clip((im[..., 0] - 70) / 110, 0, 1) * np.clip((im[..., 0] - im[..., 2]) / 24, 0, 1))[..., None]; c = im * (1 + (r - 1) * w); im = c * np.minimum(1, 246 / np.maximum(c.max(-1, keepdims=True), 1)); Image.fromarray(np.clip(im, 0, 255).astype('u1')).save(f, compress_level=1); P = assembly.head(b['P']); F = b['F']; mt = A([a == 'eye' for a, _ in assembly.S.meaning]); F = F[b['B'][:, mt].sum(1)[F].mean(1) < .3] if mt.any() else F; P = _whites_back(assembly, P, F, tk.point_colors(np.asarray(assembly.S.image[b['image']]).astype(float), b['UV'][F].mean(1))); o.append(dict(P=P - [0, 0, .001], F=F, UV=b['UV'], N=normal(P, F), png=f, width=np.zeros(len(P)), shade=(.92, .74, .70)))
+            f = os.path.join(work, f'face_{b["image"]}.png'); im = np.asarray(assembly.S.image[b['image']]).astype(float); q = np.concatenate([tk.point_colors(im, x['UV'][x['F']].mean(1)) for x, y in zip(assembly.S.parts, assembly.kind) if y == 'face' and x['image'] == b['image'] and len(x['F'])]); q = q[tk.looks_like_skin(q, True)]; r = assembly.skin[1] / np.median(q, 0) if len(q) > 40 else np.ones(3); w = (np.clip((im[..., 0] - 70) / 110, 0, 1) * np.clip((im[..., 0] - im[..., 2]) / 24, 0, 1))[..., None]; c = im * (1 + (r - 1) * w); im = c * np.minimum(1, 246 / np.maximum(c.max(-1, keepdims=True), 1)); Image.fromarray(np.clip(im, 0, 255).astype('u1')).save(f, compress_level=1); P = assembly.head(b['P']); F = b['F']; mt = A([a == 'eye' for a, _ in assembly.S.meaning]); F = F[b['B'][:, mt].sum(1)[F].mean(1) < .3] if mt.any() else F; P = _whites_back(assembly, P, F, tk.point_colors(np.asarray(assembly.S.image[b['image']]).astype(float), b['UV'][F].mean(1))); o.append(dict(P=P - [0, 0, .001], F=F, UV=b['UV'], N=normal(P, F), png=f, width=np.zeros(len(P)), shade=(.92, .74, .70)))
     return o
 
 

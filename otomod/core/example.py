@@ -73,11 +73,14 @@ class Example:
             for e in TAIL[1:4]:
                 if k.endswith(e): ds.setdefault(k[:-len(e)], {})[e.lower()] = (a.get('hash'), next((files(y) for x, y in v if x.lower() in ('vb0', 'vb1', 'vb2') and files(y)), None))
             if k.endswith(TAIL[0]): ds.setdefault(k[:-len(TAIL[0])], {})['vlr'] = (a.get('hash'), None)
+        for k, v in ov.items():   # a vertex limit under another name
+            a = {x.lower(): y for x, y in v}; nm = max((x for x in ds if k.startswith(x)), key=len, default=next(iter(ds)) if len(ds) == 1 else None)
+            if nm is not None and 'vlr' not in ds[nm] and 'override_vertex_count' in a and a.get('hash'): ds[nm]['vlr'] = (a['hash'], None)
         o = []
         for nm, b in ds.items():
             if not all(b.get(x, (0, 0))[1] for x in ('position', 'blend', 'texcoord')): continue
             P = np.fromfile(b['position'][1], PD); n = len(P); B = np.fromfile(b['blend'][1], BD); st = os.path.getsize(b['texcoord'][1]) // max(n, 1)
-            if len(B) != n or st not in (12, 20, 28, 36): continue
+            if len(B) != n or st not in (12, 20, 28, 36) or os.path.getsize(b['texcoord'][1]) != n * st: continue
             T = np.fromfile(b['texcoord'][1], np.dtype([('c', 'u1', 4), ('uv', 'f4', ((st - 4) // 8, 2))])); g = []; h_ib = None
             for k, v in ov.items():
                 if max((x for x in ds if k.startswith(x)), key=len, default=None) != nm or k[len(nm):] in TAIL[:5]: h_ib = h_ib or (dict(v).get('hash') if k == nm + 'IB' else None); continue
@@ -88,7 +91,7 @@ class Example:
                     I = np.fromfile(ib, 'u2' if 'R16' in res.get(re.sub(r'^ref\s+', '', a['ib']).lower(), {}).get('format', '') else 'u4').astype(int); rg = []
                     for x, y in v:
                         if x.lower() == 'drawindexed': rg.append(I if y.lower() == 'auto' else (lambda q: I[int(q[1]):int(q[1]) + int(q[0])])(y.split(',')))
-                    F = (np.concatenate(rg) if rg else I); F = F[:len(F) // 3 * 3].reshape(-1, 3)[:, ::-1]
+                    F = (np.concatenate(rg) if rg else I); F = F[:len(F) // 3 * 3].reshape(-1, 3)[:, ::-1]; F = F[F.max(1) < n]
                 tx = {}
                 for x, y in v:
                     f = files(y)

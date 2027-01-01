@@ -1,5 +1,5 @@
 """Input files that the usual readers refuse: uncompressed DDS textures and Draco-compressed GLB models."""
-import hashlib, os, re, struct, subprocess, tempfile
+import hashlib, os, re, struct, subprocess, tempfile, threading
 import numpy as np
 from PIL import Image
 from .base import ModError
@@ -62,7 +62,7 @@ def imported_glb(path, blender, log=print):
     from .writer import HERE
     if not blender: raise ModError('Blender is needed to open an .fbx model. Enter the location of blender.exe on the Inputs page.')
     side = os.path.splitext(path)[0] + '.textures.txt'; s = os.stat(path); extra = open(side, encoding='utf-8-sig').read() if os.path.isfile(side) else ''
-    d = os.path.join(os.path.dirname(HERE), 'work', 'imported', hashlib.md5(f'2|{os.path.abspath(path)}|{s.st_size}|{s.st_mtime_ns}|{extra}'.encode()).hexdigest()); o = os.path.join(d, 'model.glb')
+    d = os.path.join(os.path.dirname(HERE), 'work', 'imported', hashlib.md5(f'2|{os.path.abspath(path)}|{s.st_size}|{s.st_mtime_ns}|{extra}'.encode()).hexdigest()); o = os.path.join(d, 'model.glb'); part = os.path.join(d, f'model.{os.getpid()}-{threading.get_ident()}.part.glb')
     if os.path.isfile(o): return o
     os.makedirs(d, exist_ok=True); fbx = path; root = os.path.dirname(os.path.abspath(path))
     if path.lower().endswith('.zip'):
@@ -83,8 +83,8 @@ def imported_glb(path, blender, log=print):
     given = _texture_list(text, root); table = {}
     for k, (m, im) in enumerate(given.items()): q = os.path.join(d, f'texture_{k}.png'); im.save(q, compress_level=1); table[m] = q
     def run():
-        j = os.path.join(d, 'textures.json'); json.dump(table, open(j, 'w', encoding='utf-8')); r = subprocess.run([blender, '-b', '--factory-startup', '--python-exit-code', '1', '-P', os.path.join(HERE, 'bl_import.py'), '--', fbx, o, j], capture_output=True, text=True, encoding='utf-8', errors='replace', creationflags=0x08000000)
-        if r.returncode or not os.path.isfile(o): raise ModError('Blender could not open this .fbx: ' + (r.stderr or r.stdout)[-300:])
+        j = os.path.join(d, f'textures.{os.getpid()}-{threading.get_ident()}.json'); json.dump(table, open(j, 'w', encoding='utf-8')); r = subprocess.run([blender, '-b', '--factory-startup', '--python-exit-code', '1', '-P', os.path.join(HERE, 'bl_import.py'), '--', fbx, part, j], capture_output=True, text=True, encoding='utf-8', errors='replace', creationflags=0x08000000)
+        if r.returncode or not os.path.isfile(part): raise ModError('Blender could not open this .fbx: ' + (r.stderr or r.stdout)[-300:])
         return [json.loads(l[9:]) for l in r.stdout.splitlines() if l.startswith('MATERIAL ')]
     bare = [m for m, has, set_ in run() if not has and not set_]
     if bare:
@@ -94,7 +94,11 @@ def imported_glb(path, blender, log=print):
             run()
         rest = [m for m in bare if m not in guess]
         if rest: log('No texture found for: ' + ', '.join(rest) + f'. Write lines like "{rest[0]} = image.png" into {os.path.basename(side)} next to the model.')
-    log('The .fbx model was converted for OtoMod'); return o
+    try: os.replace(part, o)
+    except PermissionError:   # another OtoMod window has just finished the same model and is reading it
+        if not os.path.isfile(o): raise
+        os.remove(part)
+    log('The .fbx model was converted for OtoMod'); return o   # a cancelled import leaves no half-finished model behind
 
 
 def read_text(path):

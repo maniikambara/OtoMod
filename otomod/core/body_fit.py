@@ -101,7 +101,7 @@ def nape(s, ref):
 def skin_faces(s, n):
     """triangles of a part that show skin"""
     from .texture import point_colors, looks_like_skin
-    b = s.S.parts[n]; return looks_like_skin(point_colors(s.S.image[b['image']], b['UV'][b['F']].mean(1))) if b['image'] is not None else np.zeros(len(b['F']), bool)
+    b = s.S.parts[n]; return looks_like_skin(point_colors(s.S.image[b['image']], b['UV'][b['F']].mean(1)), True) if b['image'] is not None else np.zeros(len(b['F']), bool)
 
 
 def round_shoulders(s, ref):
@@ -141,11 +141,11 @@ def level_shoulders(s):
 
 
 def bend(s, ref):
-    """skin and tight clothes take the weights of the real body beside them, so shoulders, elbows and hips bend as in the game"""
-    P, F, D = ref; k = s.k; X, _, i = sample_points(P, F, 120000)[:3]; W = D[F[i]].mean(1); hand = [int(s.R.v[a, d]) for a in ('hand', 'foot', 'toe') for d in 'LR' if (a, d) in s.R.v] + [int(q) for d in s.R.fingers.values() for t in d.values() for q in t]; tree = cKDTree(X); n = 0; main = np.where(D[np.unique(F)].sum(0) > .5)[0]
+    """skin and tight clothes take the weights of the real body beside them, so shoulders, elbows and hips bend as in the game. Only surface that faces the same way counts: the inside of the arm must not take weights from the chest"""
+    P, F, D = ref; k = s.k; X, NX, i = sample_points(P, F, 120000)[:3]; W = D[F[i]].mean(1); hand = [int(s.R.v[a, d]) for a in ('hand', 'foot', 'toe') for d in 'LR' if (a, d) in s.R.v] + [int(q) for d in s.R.fingers.values() for t in d.values() for q in t]; tree = cKDTree(X); n = 0; main = np.where(D[np.unique(F)].sum(0) > .5)[0]
     for m, j in enumerate(s.kind):
         if j not in ('body', 'neck') or s.Q[m] is None or not len(s.S.parts[m]['F']): continue
-        Q, B = s.Q[m], s.D[m]; loose = 1 - s.S.parts[m]['B'][:, A([q == '' for q in s.jn])].sum(1); d, q = tree.query(Q, 24); g = np.exp(-(d / (.012 * k + d[:, :1])) ** 2); g /= g.sum(1, keepdims=True); N = np.zeros_like(B)
+        Q, B = s.Q[m], s.D[m]; loose = 1 - s.S.parts[m]['B'][:, A([q == '' for q in s.jn])].sum(1); d, q = tree.query(Q, 24); g = np.exp(-(d / (.012 * k + d[:, :1])) ** 2); same = g * ((NX[q] * normal(Q, s.S.parts[m]['F'])[:, None]).sum(-1) > .5); g = np.where(same.sum(1, keepdims=True) > .05 * g.sum(1, keepdims=True), same, g); g /= g.sum(1, keepdims=True); N = np.zeros_like(B)
         for c in range(24): N += W[q[:, c]] * g[:, c:c + 1]
         for d_, other in (('L', 'R'), ('R', 'L')):   # skin and shoes of one leg never follow the other leg
             mine, not_mine = ([int(s.R.v[a, e]) for a in ('thigh', 'calf', 'foot', 'toe') if (a, e) in s.R.v] for e in (d_, other)); one = (B[:, not_mine].sum(1) < .04) & (B[:, mine].sum(1) > .3); N[np.ix_(one, not_mine)] = 0
