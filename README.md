@@ -1,14 +1,15 @@
 # OtoMod
 
-OtoMod turns a rigged `.glb` character model into a Genshin Impact character mod for XXMI/GIMI. You give it the model and one existing mod for the character you want to replace. It fits the body, transfers bone weights, converts the textures and writes a finished mod zip.
+OtoMod turns a rigged `.glb` or `.fbx` character model into a Genshin Impact character mod for XXMI/GIMI. You give it the model and one existing mod for the character you want to replace. It fits the body, transfers bone weights, converts the textures and writes a finished mod zip.
 
-It runs on your own computer and sends nothing to a server.
+It runs on your own computer and never uploads your files.
 
 ## What it does
 
 - Recognises the model's bones and the character's skeleton, then fits the outfit, hair, hands and shoes to the character's body.
-- Maps tails, skirts and long hair to the character's own physics bones where they exist.
-- Creates Diffuse and LightMap textures between 1088 and 2048 px, matches the skin color, and moves eye makeup and face marks to the character's face.
+- Lets hair swing with the character's own hair bones, and tails with the character's tail, coat tails or skirt, where those bones exist.
+- Uses the example mod's mesh first. When you have downloaded the original character files, they fill in what the example lacks, such as missing bones or hashes. The skin's shadow material and the iris position also come from them, so the neck and eyes fit the game's own face.
+- Creates Diffuse and LightMap textures between 1088 and 2048 px, gives the character the model's own skin color, and moves eye makeup and face marks to the character's face.
 - Orders triangles for faster drawing.
 - Writes the `.ini` and a README, packs the zip, and opens it again to check that every file is there.
 - Shows previews: full body, head and a running pose.
@@ -35,10 +36,18 @@ Tested on Windows 11 with Python 3.14 and Blender 5.3. Other versions may work b
 
 3. Optional, for sharper textures: download [RealESRGAN_x4plus_anime_6B.pth](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth) and put it in `otomod/weights`. Without it, small textures are enlarged by plain resizing. An NVIDIA card with the CUDA version of PyTorch makes this step faster.
 
+4. Recommended: download the original files of the character you want to replace. In the `otomod` folder, run:
+
+   ```
+   python -m core.originals Sucrose
+   ```
+
+   Use `list` to see all names, or `all` to download everything (2.4 GB). The files come from [GI-Model-Importer-Assets](https://github.com/SilentNightSound/GI-Model-Importer-Assets) and are kept in `otomod/originals`. Some new characters are not in that collection.
+
 ## Use
 
 1. Double-click `OtoMod.bat`.
-2. **Inputs**: choose the `.glb` model and the folder of the example mod, then enter the character names and the game the model comes from.
+2. **Inputs**: choose the model (`.glb`, `.fbx`, or a `.zip` with an `.fbx`) and the folder of the example mod, then enter the character names and the game the model comes from.
 3. **Preview** shows the model and the example mod side by side. Drag to turn both, scroll to zoom, drag with the right button to move.
 4. Press **Inspect model**. On **Model parts**, set weapons, effects and pets to "Do not use", and the face to "Face (texture only)".
 5. Press **Build mod**. The zip is saved in the output folder.
@@ -50,8 +59,10 @@ Keyboard: Tab moves between controls, Enter or Space presses them, arrow keys mo
 
 ### What the inputs need
 
-- **Model**: a `.glb` with bones, weights and textures. Bip001, ValveBiped, Mixamo, VRM and common Blender bone names are recognised.
-- **Example mod**: a GIMI mod that replaces the whole body of the same character, with its `.ini`, `.buf`, `.ib` and texture files. All hashes come from it, so use one made for the outfit you want to replace.
+- **Model**: a `.glb` or `.fbx` with bones, weights and textures. Bip001, ValveBiped, Mixamo, VRM and common Blender bone names are recognised. Names of bones, meshes, materials and textures may be in English, Indonesian, Japanese (including MMD), Korean, Chinese or Russian. Draco-compressed files work too.
+- An `.fbx` model, or a `.zip` with an `.fbx` and its textures, is converted through Blender the first time it is opened. If the file does not say which image belongs to which material, OtoMod matches them by name and lists the materials it could not match. Then write `<model name>.textures.txt` next to the model, one line per material: `common.0 = cloth_albedo.png`. Two images joined with `+` are laid over each other: `eye = white.png + iris.png`.
+- Skeletons whose bones carry only numbers are recognised by where the bones stand.
+- **Example mod**: a GIMI mod that replaces the whole body of the same character, with its `.ini`, `.buf`, `.ib` and texture files. The hashes come from it, so use one made for the outfit you want to replace. If it has no readable mesh and the original files are downloaded, those are used instead. Type the character's name in full so OtoMod can find them.
 
 ## If the result is not right
 
@@ -59,7 +70,10 @@ Keyboard: Tab moves between controls, Enter or Space presses them, arrow keys mo
 |---|---|
 | The game face pokes through the hair | Raise Head and hair size |
 | The skirt cuts into the thighs | Lower Cloth sway |
+| Hair or a tail moves too much, or cuts into the body | Lower Hair motion or Tail motion |
 | White cloth glares | Lower White brightness |
+| Colors too bright | Lower Overall brightness |
+| Shadows look hard or cartoonish | Raise Soft shading, lower Outline thickness |
 | Body skin differs from the face | Set Skin color, or raise Skin color range |
 | Cloth turns skin colored | Lower Skin color range |
 | The body is far too short or tall | Choose the Body type yourself |
@@ -89,13 +103,14 @@ Use `inspect` instead of `build` to only check a model. The project file is the 
 - `otomod/projects/`: your saved projects
 - `otomod/work/`: previews, and backups of zips you built before
 - `otomod/weights/`: the optional upscaler file
+- `otomod/originals/`: the optional original character files
 
 ## Permissions and credits
 
 No models, textures, game files or mods are included. Use only models and example mods you are allowed to use. The finished mod contains hashes, and often the neck and iris mesh and bone weights, from the example mod, so ask its author before you share the result, and credit both authors.
 
 - [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) by Xintao Wang and others: the optional upscaler
-- [GIMI](https://github.com/SilentNightSound/GI-Model-Importer) by SilentNightSound, and [XXMI](https://github.com/SpectrumQT/XXMI-Launcher) by SpectrumQT: the mod format and loader
+- [GIMI](https://github.com/SilentNightSound/GI-Model-Importer) and [GI-Model-Importer-Assets](https://github.com/SilentNightSound/GI-Model-Importer-Assets) by SilentNightSound, and [XXMI](https://github.com/SpectrumQT/XXMI-Launcher) by SpectrumQT: the mod format, original character files and loader
 
 OtoMod is an unofficial fan project. It is not affiliated with or endorsed by HoYoverse or any other game company.
 

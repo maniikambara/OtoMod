@@ -2,11 +2,12 @@
 import glob, os, re
 from PIL import Image
 from .base import *
+from .files import open_image, read_text
 
 
 def read_ini(path):
     sections = {}; cur = None
-    for l in open(path, encoding='utf-8', errors='ignore'):
+    for l in read_text(path).splitlines(keepends=True):
         l = l.strip()
         if not l or l[0] == ';': continue
         if l[0] == '[' and ']' in l: cur = sections.setdefault(l[1:l.index(']')], []); continue
@@ -53,9 +54,9 @@ class Example:
         for f in inis:
             try: d = s._read(f)
             except Exception as e: log(f'{os.path.basename(f)} skipped: {e}'); continue
-            if d: candidates.append((sum(x['n'] for x in d), f, d))
+            if d: candidates.append((sum('Diffuse' in g['tex'] and 'LightMap' in g['tex'] for x in d for g in x['image']), sum(x['n'] for x in d), f, d))   # a variant without its own textures says nothing about the materials
         if not candidates: raise ModError('No readable character mesh in the example mod. It must contain Position.buf, Blend.buf, Texcoord.buf and .ib files.')
-        _, s.ini, s.base = max(candidates, key=lambda x: x[0]); s.folder = folder; s.face = s._find_face([s.ini] + inis); s.known_hashes = {h for f in inis for h in re.findall(r'(?mi)^\s*hash\s*=\s*(\w+)', open(f, encoding='utf-8', errors='ignore').read())}
+        _, _, s.ini, s.base = max(candidates, key=lambda x: x[:2]); s.folder = folder; s.face = s._find_face([s.ini] + inis); s.known_hashes = {h for f in inis for h in re.findall(r'(?mi)^\s*hash\s*=\s*(\w+)', read_text(f))}
 
     def _read(s, ini):
         sections = read_ini(ini); d = os.path.dirname(ini); var = {}
@@ -94,7 +95,7 @@ class Example:
                     if f and f.lower().endswith(('.dds', '.png', '.jpg')):
                         for t in ('Diffuse', 'LightMap', 'NormalMap'):
                             if t.lower() in x.lower() or (x.lower().startswith('ps-t') and t.lower() in os.path.basename(f).lower()): tx[t] = f
-                g.append(dict(name=k[len(nm):] or 'A', first=int(a['match_first_index']), F=F, tex=tx, gimi=any('gimi' in x.lower() for x, _ in v)))
+                g.append(dict(name=re.sub(r'^(Head|Body|Dress|Extra)\w*Remap\w*$', r'\1', k[len(nm):]) or 'A', first=int(a['match_first_index']), F=F, tex=tx, gimi=any('gimi' in x.lower() for x, _ in v)))
             if not g or not h_ib: continue
             D = np.zeros((n, int(B['i'].max()) + 1), 'f4'); np.add.at(D, (np.arange(n)[:, None], B['i'].astype(int)), B['w'])
             o.append(dict(name=nm, n=n, stride=st, hash=dict(position=b['position'][0], blend=b['blend'][0], texcoord=b['texcoord'][0], vlr=b.get('vlr', (None,))[0], ib=h_ib), P=P['p'].astype('f8') * FX, N=P['n'].astype('f8') * FX, UV=T['uv'][:, 0].astype('f8'), C=T['c'], D=D, image=sorted(g, key=lambda x: x['first'])))
@@ -110,6 +111,6 @@ class Example:
                     m = re.search(r'=\s*(?:ref\s+)?(Resource\w+)\s*$', l)
                     if not m or 'lightmap' in l.lower(): continue
                     q = next((x.split('=', 1)[1].strip() for x in sections.get(m[1], []) if x.lower().startswith('filename')), None); q = q and os.path.normpath(os.path.join(d, q))
-                    if q and os.path.isfile(q) and q not in fs and min(Image.open(q).size) >= 512: fs.append(q)
+                    if q and os.path.isfile(q) and q not in fs and min(open_image(q).size) >= 512: fs.append(q)
                 if h and fs: return dict(hash=h, files=fs)
         return None

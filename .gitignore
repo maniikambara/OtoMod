@@ -13,6 +13,7 @@ output/
 # Downloaded separately
 otomod/weights/*
 !otomod/weights/.gitkeep
+otomod/originals/
 
 # Other people's work: models, example mods and game files do not belong in this repository
 model/

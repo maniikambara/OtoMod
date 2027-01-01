@@ -61,10 +61,27 @@ class Skeleton:
                 if best is None or score > best[0]: best = (score, i)
             if best is None:
                 split = s._fingers_with_separate_thumb(m, c, x)
-                if split is None: return []
+                if split is None: return s._fingers_by_position(m, c)
                 tot += split[0]; o[sd] = split[1]; continue
             tot += best[0]; o[sd] = {j: [best[1] + 3 * n + q for q in range(3)] for n, j in enumerate(FINGERS)}
         return [((tot, o))]
+
+    def _fingers_by_position(s, m, c):
+        """early characters number their finger bones level by level; each bone is matched to the place it has in other characters of the same body type"""
+        from scipy.optimize import linear_sum_assignment
+        import json, os
+        table = {k: A(v, float).reshape(15, 3) for k, v in json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fingers.json'))).items()}; best = None
+        for kind, X in table.items():
+            o = {}; total = 0
+            for sd, sg in (('L', 1), ('R', -1)):
+                k = np.where((m > .3) & (c[:, 0] * sg > .12))[0]
+                if len(k) < 13: break
+                d = np.linalg.norm(c[k][None] * [sg, 1, 1] - X[:, None], axis=2); r, j = linear_sum_assignment(np.minimum(d, .05)); e = np.full(15, .05); pick = np.full(15, -1); e[r] = d[r, j]; pick[r] = k[j]; ok = e < .016
+                if ok.sum() < 13 or np.ptp(pick[ok]) > 22: break
+                for i in np.where(~ok)[0]: pick[i] = pick[i - 1] if i % 3 else pick[i + 1]   # a finger bone the character does not use: its neighbour moves that part
+                total += np.minimum(e, .02).sum(); o[sd] = {f: [int(q) for q in pick[3 * n:3 * n + 3]] for n, f in enumerate(FINGERS)}
+            if len(o) == 2 and (best is None or total < best[0]): best = (total, o)
+        return [(10 - best[0] * 20, best[1])] if best else []
 
     def _fingers_with_separate_thumb(s, m, c, x):
         """four fingers in sequence (twelve bones) plus the three-bone chain nearest to the index finger, for one hand"""
@@ -104,7 +121,7 @@ class Skeleton:
             t, r = along(P, T, sd); w = np.zeros(s.nm)
             for f in s.fingers[sd].values(): w += s._neighbour_bones(f[0], jr)
             s.v['hand', sd] = int(w.argmax()); b = [*jr, s.v['hand', sd]]
-            s.v['forearm', sd] = s._main_bone((t > 1.15) & (t < 1.60) & (r < .07 * k), b); s.v['upper_arm', sd] = s._main_bone((t > .30) & (t < .80) & (r < .08 * k), [*b, s.v['forearm', sd]])
+            s.v['forearm', sd] = s._main_bone((t > 1.15) & (t < 1.60) & (r < .07 * k), b); central = list(np.where(np.abs(s.c[:, 0]) < .05 * k)[0]); s.v['upper_arm', sd] = s._main_bone((t > .30) & (t < .80) & (r < .08 * k), [*b, s.v['forearm', sd], *central])   # a coat over the arm may belong to the chest
             t, r = along(P, T, sd, True); s.v['calf', sd] = s._main_bone((t > 1.25) & (t < 1.75) & (r < .08 * k)); near = P[:, 0] * sg > -.005
             s.v['foot', sd] = s._main_bone(near & (P[:, 1] < T['leg'][1] * .6) & (r < .16 * k), [s.v['calf', sd]])
             j = s._main_bone(near & (P[:, 1] < T['leg'][1] * .55) & (P[:, 2] > T['fingers'][2] + .02 * k), [s.v['calf', sd], s.v['foot', sd]]); 
@@ -116,7 +133,7 @@ class Skeleton:
         s.v['head', ''] = s._main_bone(y > ky + .10 * k, lim, .06 * k); lim.append(s.v['head', '']); core = tg & (np.abs(P[:, 2] - T['neck'][2]) < .125 * k)   # close to the body, so a scarf or backpack is not taken for the chest
         s.v['chest', ''] = s._main_bone(core & (y > by - .06 * k) & (y < by + .01 * k), lim, .03 * k); low = list(np.where((s.c[:, 1] < by) | (s.c[:, 1] > ky + .04 * k))[0]); s.v['neck', ''] = s._main_bone(tg & (y > (by + ly) / 2 + .012 * k) & (y < (ly + ky) / 2) & (np.hypot(P[:, 0], P[:, 2] - T['neck'][2]) < .048 * k), [*lim, s.v['chest', ''], *low], .03 * k); lim.append(s.v['neck', ''])
         for sd in 'LR':
-            sg = 1 if sd == 'L' else -1; w = s._neighbour_bones(s.v['upper_arm', sd], [*lim, s.v['chest', '']]); w[(s.c[:, 0] * sg < .02 * k) | (s.c[:, 0] * sg > T['shoulder'][0] + .010 * k) | (s.c[:, 1] < by - .10 * k)] = 0
+            sg = 1 if sd == 'L' else -1; w = s._neighbour_bones(s.v['upper_arm', sd], [*lim, s.v['chest', '']]); w[(s.c[:, 0] * sg < .02 * k) | (s.c[:, 0] * sg > T['shoulder'][0] + .010 * k) | (s.c[:, 1] < by - .10 * k) | (s.c[:, 2] > T['shoulder'][2] + .10 * k)] = 0   # in front of that lie the breast bones
             if w.max() > .5: s.v['clavicle', sd] = int(w.argmax())
         s._mirror(k); lim += [s.v[x] for x in s.v if x[0] == 'clavicle']; w = np.minimum(s._neighbour_bones(s.v['thigh', 'L'], lim), s._neighbour_bones(s.v['thigh', 'R'], lim)); w[(np.abs(s.c[:, 0]) > .05 * k)] = 0; s.v['pelvis', ''] = int(w.argmax()) if w.max() > .05 else s._main_bone(tg & (np.abs(y - hy - .04 * k) < .04 * k), lim, .04)
         # spine bones: owners of horizontal slices from hips to chest, bottom to top
@@ -126,8 +143,44 @@ class Skeleton:
             if q is not None and q not in s.spine and q not in lim and s.D[tg & (np.abs(y - h) < .015 * k)][:, q].sum() > .30 * (tg & (np.abs(y - h) < .015 * k)).sum(): s.spine.append(q)
         if s.v['chest', ''] in s.spine: s.spine.remove(s.v['chest', ''])
         s.spine.append(s.v['chest', ''])
+        s._game_order(k, jr)
         for a in s.v:
             if s.v[a] is None: raise ModError(f'Bone "{" ".join(a)}" was not found in the example mod.')
+
+    def _plausible(s, a, j, k):
+        """does bone j carry vertices where body part a of this body type is?"""
+        if not 0 <= j < s.nm or s.m[j] < .5: return False
+        T, c, sg = s.T, s.c[j], {'L': 1, 'R': -1}.get(a[1], 0); q = np.abs(c) if sg else c
+        if sg and c[0] * sg < -.01 * k: return False
+        ends = dict(thigh=('hip', 'knee'), calf=('knee', 'leg'), forearm=('elbow', 'hand'), clavicle=('neck', 'shoulder')).get(a[0])
+        if ends: p, r = project_onto(q[None], T[ends[0]], T[ends[1]]); return bool(-.35 < p[0] < 1.35 and r[0] < .11 * k)
+        if a[0] == 'foot': return bool(c[1] < T['leg'][1] * 1.4 and c[2] < T['fingers'][2] + .06 * k)
+        if a[0] == 'toe': return bool(c[1] < T['leg'][1] and c[2] > T['leg'][2] + .03 * k)
+        if a[0] == 'neck': return bool(abs(c[0]) < .03 * k and T['shoulder'][1] < c[1] < T['head'][1] + .06 * k)
+        return bool(abs(c[0]) < .05 * k and c[1] > T['head'][1] - .03 * k)   # head
+
+    def _game_order(s, k, finger_bones):
+        """The game numbers its bones in one of two fixed orders, seen in all original characters. Counting from the hands gives every
+        main bone; a counted bone replaces the guess only when it also sits in the right place."""
+        L, R = s.v['hand', 'L'], s.v['hand', 'R']; v = {}; spine = []
+        up = lambda j: 0 <= j < s.nm and j not in finger_bones and s.m[j] > .5 and abs(s.c[j][0]) < .04 * k and s.T['hip'][1] - .02 * k < s.c[j][1] < s.T['shoulder'][1] + .06 * k
+        # by name: head, L calf, L clavicle, L fingers, L foot, L forearm, L hand, L thigh, L toe, neck, R calf, R clavicle, ..., spine, spine1, spine2
+        if L < R and s._plausible(('foot', 'L'), L - 2, k) and s._plausible(('foot', 'R'), R - 2, k):
+            s.order = 'by name'; gap = R - L - 6; calf = L - 2 - gap
+            v = {('foot', 'L'): L - 2, ('forearm', 'L'): L - 1, ('thigh', 'L'): L + 1, ('toe', 'L'): L + 2, ('neck', ''): L + 3, ('calf', 'R'): L + 4, ('clavicle', 'R'): L + 5, ('foot', 'R'): R - 2, ('forearm', 'R'): R - 1, ('thigh', 'R'): R + 1, ('toe', 'R'): R + 2, ('calf', 'L'): calf, ('clavicle', 'L'): calf + 1, ('head', ''): calf - 1}; j = R + 3
+            while up(j) and len(spine) < 3 and (not spine or s.c[j][1] > s.c[spine[-1]][1]): spine.append(j); j += 1
+        # from the root up: spine, spine1, spine2, neck, head, clavicle ... forearm, hand, fingers; each leg from thigh to toe
+        elif s.v['neck', ''] == 3 and s.v['head', ''] == 4 and s.v['chest', ''] == 2 and up(1):
+            s.order = 'by hierarchy'; spine = [0, 1, 2]; v = {(n, sd): s.v['calf', sd] + d for sd in 'LR' for n, d in (('thigh', -1), ('foot', 1), ('toe', 2))} | {('forearm', sd): s.v['hand', sd] - 1 for sd in 'LR'}
+        else: s.order = None
+        s.corrected = {}
+        for a, j in v.items():
+            if s.v.get(a) != j and s._plausible(a, j, k): s.corrected[a] = (s.v.get(a), j); s.v[a] = j
+        if s.v['neck', ''] is None: s.v['neck', ''] = L + 3 if s.order == 'by name' and L + 3 < s.nm else s.v['chest', '']   # a covered neck may carry no vertices
+        if spine and s.c[spine[-1]][1] > s.T['shoulder'][1] - .20 * k:
+            new = [s.v['pelvis', '']] + [x for x in spine if x != s.v['pelvis', '']]
+            if new != s.spine: s.corrected['spine', ''] = (s.spine, new); s.spine = new; s.v['chest', ''] = new[-1]
+        if s.corrected: s.log('Bones corrected with the game\'s own bone order: ' + ', '.join(' '.join(a).strip() for a in s.corrected))
 
     def _mirror(s, k):
         """Genshin skeletons are symmetric: right bones are matched to their left partners"""

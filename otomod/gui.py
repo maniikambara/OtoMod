@@ -1,4 +1,4 @@
-"""OtoMod: builds Genshin character mods (XXMI/GIMI) from a .glb model and one example mod, entirely on this computer."""
+"""OtoMod: builds Genshin character mods (XXMI/GIMI) from a .glb or .fbx model and one example mod, entirely on this computer."""
 import glob, json, os, queue, re, subprocess, sys, threading, time, traceback
 from tkinter import colorchooser, filedialog, messagebox
 
@@ -20,8 +20,8 @@ TABS = ('Full body', 'Head', 'Run test', 'Process log')
 # key, label, minimum, maximum, default, hint
 SLIDERS = {
     'Shape': [('head', 'Head and hair size', .85, 1.15, 1, 'Raise it if the game face pokes through the hair.'), ('width', 'Torso width', .85, 1.15, 1, ''), ('arm', 'Arm thickness', .8, 1.2, 1, ''), ('leg', 'Leg thickness', .8, 1.2, 1, ''), ('shoe', 'Shoe size', .8, 1.2, 1, ''), ('heel', 'Heel height', .8, 1.3, 1, 'The soles stay on the ground.'), ('outline', 'Outline thickness', 0, 1.5, .9, '')],
-    'Motion': [('hang', 'Hanging sleeves and hair', 0, 1, 1, 'Long sleeves and hair hang down naturally. 0 keeps the pose of the model.'), ('cloth_sway', 'Cloth sway', 0, .6, .25, 'Lower it if the skirt cuts into the thighs.'), ('hair_sway', 'Hair sway', 0, .6, .22, '')],
-    'Texture': [('folds', 'Fold contrast', 0, 1.5, .8, ''), ('shadow', 'Corner shading', 0, 1, .55, ''), ('saturation', 'Color saturation', .7, 1.4, 1.05, ''), ('bloom', 'White brightness', .2, 1, .55, 'Lower it if whites glare in game.'), ('skin', 'Skin color range', .4, 2, 1, 'Raise it if some skin is not matched. Lower it if cloth changes too.'), ('hair_shine', 'Hair shine', 0, 1, .28, ''), ('makeup', 'Eye makeup and face marks', 0, 1.2, .9, '')]}
+    'Motion': [('hang', 'Hanging sleeves and hair', 0, 1, 1, 'Long sleeves and hair hang down naturally. 0 keeps the pose of the model.'), ('cloth_sway', 'Cloth sway', 0, .6, .25, 'Lower it if the skirt cuts into the thighs.'), ('hair_motion', 'Hair motion', 0, 1, .8, "Free hair swings with the character's own hair bones. 0 fixes it to the head."), ('tail_motion', 'Tail motion', 0, 1, .7, "A tail swings with the character's coat tails or skirt.")],
+    'Texture': [('folds', 'Fold contrast', 0, 1.5, .8, ''), ('shadow', 'Corner shading', 0, 1, .55, ''), ('saturation', 'Color saturation', .7, 1.4, 1.05, ''), ('bloom', 'White brightness', .2, 1, .55, 'Lower it if whites glare in game.'), ('skin', 'Skin color range', .4, 2, 1, 'Raise it if some skin is not matched. Lower it if cloth changes too.'), ('hair_shine', 'Hair shine', 0, 1, .28, ''), ('makeup', 'Eye makeup and face marks', 0, 1.2, .9, ''), ('glint', 'White eye highlights', 0, 1, 1, 'Set to 0 to remove the white shapes from the irises.'), ('tone', 'Overall brightness', .7, 1.1, 1, 'Lower it for darker colors.'), ('soft', 'Soft shading', 0, 1, 0, 'Raise it for painted gradients instead of hard cartoon shadows.')]}
 
 
 def ui_font(n, bold=False): return ctk.CTkFont('Segoe UI', n, 'bold' if bold else 'normal')
@@ -86,12 +86,12 @@ class App(ctk.CTk):
 
     # ---------- inputs page
     def _build_materials(s):
-        h = ctk.CTkScrollableFrame(s.content, fg_color='transparent'); h.grid_columnconfigure(1, weight=1); s._heading(h, 'Inputs', 'The source model must be a .glb with bones and textures. The example mod is any GIMI mod folder for the Genshin character you are replacing; its hashes and bone weights are read from there.'); s.v = {}; s.fields = {}
+        h = ctk.CTkScrollableFrame(s.content, fg_color='transparent'); h.grid_columnconfigure(1, weight=1); s._heading(h, 'Inputs', 'The source model must be a .glb, or an .fbx (also inside a .zip), with bones and textures. The example mod is any GIMI mod folder for the Genshin character you are replacing; its hashes and bone weights are read from there.'); s.v = {}; s.fields = {}
         def add_row(r, k, t, choose=None, content='', score=None, helper=''):
             s.label(h, t, 13).grid(row=r, column=0, sticky='nw', pady=(10, 0), padx=(0, 18)); v = ctk.StringVar(value=content); s.v[k] = v; g = dict(height=36, corner_radius=6, border_width=1, border_color=FIELD_BORDER, fg_color=PANEL, text_color=TEXT, font=ui_font(13)); w = ctk.CTkComboBox(h, variable=v, values=list(score), button_color=CONTROL, button_hover_color=CONTROL_HOVER, dropdown_font=ui_font(13), **g) if score else ctk.CTkEntry(h, textvariable=v, **g); w.grid(row=r, column=1, sticky='ew', pady=(6, 0))
             if choose: s.button(h, 'Browse', choose, width=80).grid(row=r, column=2, padx=(8, 4), pady=(6, 0))
             b = s.label(h, helper, 12, redup=True, wraplength=640); helper and b.grid(row=r + 1, column=1, columnspan=2, sticky='w'); s.fields[k] = (w, b, helper, r + 1); v.trace_add('write', lambda *_: s._mark_field(k))
-        add_row(2, 'model', 'Source model (.glb)', lambda: s._browse('model')); add_row(4, 'example', 'Example mod folder', lambda: s._browse('example')); add_row(6, 'genshin', 'Genshin character', helper='The character being replaced, for example Kirara.'); add_row(8, 'mod', 'Mod character', helper='The character in the source model, for example Nekomiya.'); add_row(10, 'origin', "Model's game", content=ORIGINS[0], score=ORIGINS, helper='Used in the README title and copyright section.')
+        add_row(2, 'model', 'Source model (.glb, .fbx, .zip)', lambda: s._browse('model')); add_row(4, 'example', 'Example mod folder', lambda: s._browse('example')); add_row(6, 'genshin', 'Genshin character', helper='The character being replaced, for example Kirara.'); add_row(8, 'mod', 'Mod character', helper='The character in the source model, for example Nekomiya.'); add_row(10, 'origin', "Model's game", content=ORIGINS[0], score=ORIGINS, helper='Used in the README title and copyright section.')
         add_row(12, 'output', 'Output folder', lambda: s._browse('output'), os.path.join(ROOT, 'output')); add_row(14, 'version', 'Version', content='V1'); add_row(16, 'changes', 'Change notes', helper='Written to the README. Separate items with semicolons.'); add_row(18, 'example_credit', 'Example mod author', helper='Name for the credits section. Optional.'); add_row(20, 'blender', 'Blender location', lambda: s._browse('blender')); return h
 
     def _mark_field(s, k, message=''):
@@ -100,7 +100,7 @@ class App(ctk.CTk):
 
     def _browse(s, k):
         a = s.v[k].get(); d = os.path.dirname(a) if a else os.path.join(ROOT, dict(model='model', example='char').get(k, ''))
-        if k == 'model': f = filedialog.askopenfilename(initialdir=d, filetypes=[('GLB model', '*.glb')])
+        if k == 'model': f = filedialog.askopenfilename(initialdir=d, filetypes=[('Model', '*.glb *.fbx *.zip')])
         elif k == 'blender': f = filedialog.askopenfilename(filetypes=[('blender.exe', 'blender.exe')])
         else: f = filedialog.askdirectory(initialdir=d)
         if f: s.v[k].set(os.path.normpath(f)); k == 'model' and not s.v['mod'].get() and s.v['mod'].set(re.sub(r'[_\W]+', ' ', os.path.splitext(os.path.basename(f))[0]).strip().title())
@@ -253,8 +253,8 @@ class App(ctk.CTk):
     def _validate(s, p):
         """flag every field that needs fixing; returns a summary for the bottom bar, or None when ready"""
         e = {}; [s._mark_field(k) for k in s.fields]; latin = lambda x: re.search(r'[A-Za-z0-9]', x)
-        if not p['model']: e['model'] = 'Choose a .glb model file.'
-        elif not p['model'].lower().endswith('.glb') or not os.path.isfile(p['model']): e['model'] = 'This .glb file was not found. Press Browse to locate it.'
+        if not p['model']: e['model'] = 'Choose a .glb or .fbx model, or a .zip with an .fbx and its textures.'
+        elif not p['model'].lower().endswith(('.glb', '.fbx', '.zip')) or not os.path.isfile(p['model']): e['model'] = 'This model file was not found. Press Browse to locate it.'
         if not p['example']: e['example'] = 'Choose an example mod folder.'
         elif not os.path.isdir(p['example']): e['example'] = 'This folder was not found. Press Browse to locate it.'
         elif not glob.glob(os.path.join(glob.escape(p['example']), '**', '*.ini'), recursive=True): e['example'] = 'This folder has no .ini file, so it is not a GIMI mod.'

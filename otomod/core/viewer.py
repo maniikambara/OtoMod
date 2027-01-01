@@ -23,7 +23,8 @@ def read_scene(kind, path, log=print):
         z = sum(map(len, V)); u, f = np.unique(F, return_inverse=True); V.append(P[u]); U.append(UV[u]); T.append(f.reshape(-1, 3) + z); K.append(np.full(len(F), number.get(key, -1)))
     if kind == 'model':
         from .source import Source
-        S = Source(path, log)
+        from .engine import find_blender
+        S = Source(path, log, find_blender())
         for b in S.parts:
             i = b['image'] if b['image'] is not None and S.image[b['image']] is not None else None
             if len(b['F']): add(b['P'], b['F'], b['UV'], i, lambda: S.image[i])

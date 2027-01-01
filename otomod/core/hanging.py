@@ -12,7 +12,11 @@ def find_strands(S, ar, depth, jn, floor):
     def subtree(i): return [i] + [k for c in children[i] for k in subtree(c)]
     for r in range(n):
         if not loose[r] or (S.parent_of[r] >= 0 and loose[S.parent_of[r]]): continue
-        t = subtree(r); low = min(S.pos[k][1] for k in t); long_enough = max(depth[k] for k in t) >= 4
+        t = subtree(r); low = min(S.pos[k][1] for k in t)
+        if jn[r] == 'cloth' and ar[r][0] in ARM_ROOTS and sum(not children[k] and depth[k] - depth[r] >= 6 for k in t) >= 4:   # many chains side by side are a cape: it keeps its width and hangs from the back, not from the arm
+            for k in t: ar[k] = ('spine', '')
+            continue
+        long_enough = max(depth[k] for k in t) >= 4
         if jn[r] == 'hair' and ar[r][0] == 'head' and long_enough and low < shoulder - .25 * (shoulder - hip): kind, start, full = 'hair', 1.5, 5.5
         elif jn[r] == 'cloth' and ar[r][0] in ARM_ROOTS and long_enough and low < hip + .15 * (shoulder - hip): kind, start, full = 'cloth', .8, 4.2
         else: continue
